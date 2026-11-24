@@ -164,7 +164,11 @@ export const SettingsView: React.FC = () => {
 
   const currentFy = getFyForDate(new Date().toISOString());
   const currentSeries = Object.values(invoiceSeries).find((s) => s.fy === currentFy) || null;
-  const seriesList = Object.values(invoiceSeries).sort((a, b) => b.fy.localeCompare(a.fy));
+  // Only GST tax-invoice series here — cash-memo counters ('CM-<fy>') are
+  // automatic and have no owner control.
+  const seriesList = Object.values(invoiceSeries)
+    .filter((s) => !s.fy.startsWith('CM-'))
+    .sort((a, b) => b.fy.localeCompare(a.fy));
 
   const handleSaveSeriesNext = () => {
     const next = Number(seriesDraft);
@@ -554,6 +558,19 @@ export const SettingsView: React.FC = () => {
             </div>
 
             <div>
+              <Label className="mb-1">{t('settings.fOrderNo')}</Label>
+              <Input
+                type="text"
+                maxLength={40}
+                value={formData.order_number ?? ''}
+                onChange={(e) => handleChange('order_number', e.target.value)}
+                placeholder="+91 98250 99999"
+                title={t('settings.fOrderNoHint')}
+                className="w-full font-mono"
+              />
+            </div>
+
+            <div>
               <Label className="mb-1">{t('settings.fEmailAcct')}</Label>
               <Input
                 type="email"
@@ -645,7 +662,7 @@ export const SettingsView: React.FC = () => {
             {t('settings.fyNote2')}
           </p>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <Label className="mb-1">{t('settings.fFyStart')}</Label>
               <Input
@@ -672,6 +689,34 @@ export const SettingsView: React.FC = () => {
                   </option>
                 ))}
               </Select>
+            </div>
+
+            <div>
+              <Label className="mb-1">{t('settings.fPriceMode')}</Label>
+              <Select
+                required
+                value={formData.gst_price_mode}
+                onChange={(e) => handleChange('gst_price_mode', e.target.value)}
+                title={t('settings.fPriceModeHint')}
+                className="w-full"
+              >
+                <option value="inclusive">{t('settings.priceModeInclusive')}</option>
+                <option value="exclusive">{t('settings.priceModeExclusive')}</option>
+              </Select>
+              <p className="mt-1 text-[11px] text-muted-foreground">{t('settings.fPriceModeHint')}</p>
+            </div>
+
+            <div>
+              <Label className="mb-1">{t('settings.fHsn')}</Label>
+              <Input
+                type="text"
+                value={formData.default_hsn_code ?? ''}
+                onChange={(e) => handleChange('default_hsn_code', e.target.value)}
+                className="w-full font-mono"
+                placeholder={t('settings.fHsnPh')}
+                title={t('settings.fHsnHint')}
+              />
+              <p className="mt-1 text-[11px] text-muted-foreground">{t('settings.fHsnHint')}</p>
             </div>
           </div>
         </div>

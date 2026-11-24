@@ -76,6 +76,8 @@ const WRITABLE_SETTINGS_FIELDS = new Set([
   'state_code',
   'logo_data',
   'gujarati_name',
+  'order_number',
+  'gst_price_mode',
 ]);
 
 // PNG/JPEG data URL cap (~1 MB image). Bigger files are rejected at the
@@ -194,6 +196,21 @@ function validateSettingsRow(row: SettingsRow): SettingsResult | null {
   if (guName !== undefined && guName !== null && guName !== '') {
     if (typeof guName !== 'string' || guName.trim().length === 0 || guName.length > 200) {
       return fail('INVALID_GUJARATI_NAME', 'Gujarati business name must be 200 characters or fewer.');
+    }
+  }
+  // Optional order number (second phone): empty/null clears it; the same
+  // 40-char cap as the primary phone.
+  const orderNo = row.order_number;
+  if (orderNo !== undefined && orderNo !== null && orderNo !== '') {
+    if (typeof orderNo !== 'string' || orderNo.trim().length === 0 || orderNo.length > 40) {
+      return fail('INVALID_ORDER_NUMBER', 'Order number must be 40 characters or fewer.');
+    }
+  }
+  // GST price mode: exactly the two known values (v22).
+  const priceMode = row.gst_price_mode;
+  if (priceMode !== undefined && priceMode !== null && priceMode !== '') {
+    if (priceMode !== 'inclusive' && priceMode !== 'exclusive') {
+      return fail('INVALID_GST_PRICE_MODE', 'GST price mode must be inclusive or exclusive.');
     }
   }
   return null;

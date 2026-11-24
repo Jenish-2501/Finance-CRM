@@ -25,12 +25,12 @@ beforeAll(async () => {
   api = await loadStore();
   const st = state();
   const prod = st.createProduct(
-    { product_name: 'Return Credit Widget', sku: 'RCW-1', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+    { product_name: 'Return Credit Widget', hsn_code: 'RCW-1', description: '', primary_unit_id: 'uom-pcs', is_active: true },
     100
   );
   prodId = prod.id;
   const prod2 = st.createProduct(
-    { product_name: 'Return Credit Widget II', sku: 'RCW-2', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+    { product_name: 'Return Credit Widget II', hsn_code: 'RCW-2', description: '', primary_unit_id: 'uom-pcs', is_active: true },
     100
   );
   prod2Id = prod2.id;

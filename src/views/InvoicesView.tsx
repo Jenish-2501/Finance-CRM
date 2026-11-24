@@ -1,17 +1,21 @@
-import React, { useState } from 'react';
+import React, { Fragment, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { Invoice, InvoiceStatus } from '../types/database';
-import { formatINR } from '../utils/calculations';
+import { formatINR, formatBoxPcsQty, BoxPcsDisplay } from '../utils/calculations';
+import { buildInvoiceLedgerModel } from '../utils/invoiceLedger';
 import { buildInvoiceModeDoc, invoiceDocFilename, docToBase64, InvoiceDocMode } from '../utils/invoiceDocs';
 import {
   Search,
   Eye,
   Download,
   Printer,
-  MoreVertical
+  MoreVertical,
+  ChevronDown,
+  ChevronRight
 } from 'lucide-react';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
+import { QuantityCell } from '../components/common/QuantityCell';
 import { Button, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
 import { InvoicePrintView } from '../components/invoice/InvoicePrintView';
 import { useT } from '../i18n';
@@ -20,6 +24,14 @@ interface InvoicesViewProps {
   selectedInvoiceId?: string | null;
   onOpenPaymentModal?: (invoiceId: string) => void;
   onNavigateToBilling?: () => void;
+}
+
+// Inline quantity for the expanded per-product net strip. Whole quantities stay
+// a single text node ("70 PCS"); a mixed BOX/PCS split keeps its second line.
+function inlineQty(qty: number, unit: string, box: BoxPcsDisplay | null) {
+  const text = formatBoxPcsQty(qty, unit, box);
+  if (!text.includes('\n')) return text;
+  return <span className="whitespace-pre-line">{text}</span>;
 }
 
 // One row's action menu: document downloads/prints (challan ledger, tax
@@ -90,6 +102,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | InvoiceStatus>('ALL');
   const [activeInvoiceId, setActiveInvoiceId] = useState<string | null>(selectedInvoiceId);
+  // Expandable row: which invoice's challan trail is open under its row.
+  const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
 
   const allInvoices = Object.values(invoices).sort(
     (a, b) => new Date(b.invoice_date).getTime() - new Date(a.invoice_date).getTime()
@@ -129,6 +143,33 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     const pays = Object.values(state.invoicePayments).filter((p) => p.invoice_id === inv.id);
     const allocs = Object.values(state.invoiceAllocations).filter((a) => a.invoice_id === inv.id);
     return buildInvoiceModeDoc(inv, items, pays, allocs, mode, state);
+  };
+
+  // Challan trail behind an invoice — the SAME pure model the ledger PDF is
+  // drawn from (deliveries + accepted returns in movement units, KG for
+  // piece-mapped rows), grouped challan-by-challan so a multi-line challan
+  // shares one Date / Challan / Type cell, mirroring the paper.
+  const challanDetailFor = (inv: Invoice) => {
+    const s = useAccountingStore.getState();
+    const model = buildInvoiceLedgerModel({
+      invoice: inv,
+      items: Object.values(s.invoiceItems).filter((i) => i.invoice_id === inv.id),
+      allocations: Object.values(s.invoiceAllocations).filter((a) => a.invoice_id === inv.id),
+      movements: s.customerInventoryMovements,
+      products: s.products,
+      uoms: s.uoms,
+      productUnits: s.productUnits,
+      getPieceWeightMapping: s.getPieceWeightMapping,
+      getBoxMapping: s.getBoxMapping
+    });
+    const groups: Array<{ key: string; rows: typeof model.rows }> = [];
+    for (const r of model.rows) {
+      const key = `${r.challanRef}|${r.kind}|${r.date}`;
+      const last = groups[groups.length - 1];
+      if (last && last.key === key) last.rows.push(r);
+      else groups.push({ key, rows: [r] });
+    }
+    return { model, groups };
   };
 
   const handleDownload = async (inv: Invoice, mode: InvoiceDocMode) => {
@@ -248,6 +289,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             <caption className="sr-only">{t('invoices.caption')}</caption>
             <THead>
               <TR className="hover:bg-transparent">
+                <TH scope="col" className="w-8" />
                 <TH scope="col" className="py-3">{t('invoices.thNumber')}</TH>
                 <TH scope="col">{t('invoices.thDate')}</TH>
                 <TH scope="col">{t('invoices.thCustomer')}</TH>
@@ -261,7 +303,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             <TBody>
               {filteredInvoices.length === 0 ? (
                 <tr>
-                  <TD colSpan={8} className="py-8 text-center text-muted-foreground">
+                  <TD colSpan={9} className="py-8 text-center text-muted-foreground">
                     {t('invoices.empty')}
                   </TD>
                 </tr>
@@ -273,16 +315,35 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     FINALIZED: 'success' as const,
                     CANCELLED: 'danger' as const
                   };
+                  const expanded = expandedInvoiceId === inv.id;
+                  const detail = expanded ? challanDetailFor(inv) : null;
 
                   return (
-                    <TR
-                      key={inv.id}
-                      className="group cursor-pointer"
-                      onClick={() => setActiveInvoiceId(inv.id)}
-                    >
-                      <TD className="font-mono font-bold group-hover:text-foreground">
-                        {inv.invoice_number}
-                      </TD>
+                    <Fragment key={inv.id}>
+                      <TR
+                        className="group cursor-pointer"
+                        onClick={() => setActiveInvoiceId(inv.id)}
+                      >
+                        <TD
+                          className="text-center"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpandedInvoiceId(expanded ? null : inv.id);
+                          }}
+                        >
+                          <button
+                            type="button"
+                            aria-label={t('invoices.expand')}
+                            aria-expanded={expanded}
+                            title={t('invoices.expand')}
+                            className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+                          >
+                            {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                          </button>
+                        </TD>
+                        <TD className="font-mono font-bold group-hover:text-foreground">
+                          {inv.invoice_number}
+                        </TD>
 
                       <TD className="font-mono text-muted-foreground text-[11px]">
                         {new Date(inv.invoice_date).toLocaleDateString()}
@@ -341,7 +402,108 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           />
                         </div>
                       </TD>
-                    </TR>
+                      </TR>
+
+                      {/* Expanded row: every challan that shaped this bill,
+                          grouped per challan — same reading rules as the
+                          printed ledger (merged Date/Challan/Type cells,
+                          returns lead with −). */}
+                      {expanded && detail && (
+                        <TR className="bg-muted/40">
+                          <TD colSpan={9} className="p-0">
+                            <div className="px-4 py-3">
+                              <div className="overflow-x-auto">
+                                <Table className="text-left border-collapse">
+                                  <caption className="sr-only">{t('invoices.expand')}</caption>
+                                  <THead>
+                                    <TR className="hover:bg-transparent">
+                                      <TH scope="col">{t('invoices.expChallan')}</TH>
+                                      <TH scope="col">{t('invoices.expDate')}</TH>
+                                      <TH scope="col">{t('invoices.expType')}</TH>
+                                      <TH scope="col">{t('invoices.expProduct')}</TH>
+                                      <TH scope="col" className="text-right">{t('invoices.expQty')}</TH>
+                                      <TH scope="col" className="text-right">{t('invoices.expWeight')}</TH>
+                                    </TR>
+                                  </THead>
+                                  <TBody>
+                                    {detail.groups.map((g) => {
+                                      const head = g.rows[0];
+                                      return (
+                                        <Fragment key={g.key}>
+                                          <TR>
+                                            <TD rowSpan={g.rows.length} className="font-mono text-[11px] font-semibold align-top">
+                                              {head.challanRef}
+                                              {head.broughtForward && (
+                                                <span className="block text-[10px] font-normal text-muted-foreground">
+                                                  {t('invoices.expBroughtForward')}
+                                                </span>
+                                              )}
+                                            </TD>
+                                            <TD rowSpan={g.rows.length} className="font-mono text-[11px] text-muted-foreground align-top">
+                                              {new Date(head.date).toLocaleDateString()}
+                                            </TD>
+                                            <TD rowSpan={g.rows.length} className="align-top">
+                                              <Badge variant={head.kind === 'RETURN' ? 'warning' : 'success'} size="sm">
+                                                {head.kind === 'RETURN' ? t('invoices.expReturn') : t('invoices.expDelivery')}
+                                              </Badge>
+                                            </TD>
+                                            <TD>
+                                              <div className="font-semibold">{head.productName}</div>
+                                            </TD>
+                                            <TD className="text-right font-mono font-bold whitespace-nowrap">
+                                              <QuantityCell
+                                                qty={head.quantity}
+                                                unit={head.unitCode}
+                                                box={head.boxPcs}
+                                                prefix={head.kind === 'RETURN' ? '− ' : ''}
+                                              />
+                                            </TD>
+                                            <TD className="text-right font-mono text-[11px] whitespace-nowrap">
+                                              {head.weightKg !== null ? `${head.kind === 'RETURN' ? '− ' : ''}${head.weightKg}` : '—'}
+                                            </TD>
+                                          </TR>
+                                          {g.rows.slice(1).map((r, idx) => (
+                                            <TR key={`${g.key}-${idx}`}>
+                                              <TD>
+                                                <div className="font-semibold">{r.productName}</div>
+                                              </TD>
+                                              <TD className="text-right font-mono font-bold whitespace-nowrap">
+                                                <QuantityCell
+                                                  qty={r.quantity}
+                                                  unit={r.unitCode}
+                                                  box={r.boxPcs}
+                                                  prefix={r.kind === 'RETURN' ? '− ' : ''}
+                                                />
+                                              </TD>
+                                              <TD className="text-right font-mono text-[11px] whitespace-nowrap">
+                                                {r.weightKg !== null ? `${r.kind === 'RETURN' ? '− ' : ''}${r.weightKg}` : '—'}
+                                              </TD>
+                                            </TR>
+                                          ))}
+                                        </Fragment>
+                                      );
+                                    })}
+                                  </TBody>
+                                </Table>
+                              </div>
+                              {/* Per-product net: what this bill actually charged for. */}
+                              {detail.model.summaries.length > 0 && (
+                                <div className="mt-2 font-mono text-[11px] text-muted-foreground">
+                                  <span className="uppercase tracking-wide text-[10px] font-semibold">
+                                    {t('invoices.expNetCaption')}:{' '}
+                                  </span>
+                                  {detail.model.summaries.map((sm) => (
+                                    <span key={sm.productId} className="inline-block mr-4">
+                                      {sm.productName}: {t('invoices.expDelivered')} {inlineQty(sm.deliveredQty, sm.unitCode, sm.boxPcs)} • {t('invoices.expReturned')} {inlineQty(sm.returnedQty, sm.unitCode, sm.boxPcs)} • {t('invoices.expNet')} {inlineQty(sm.netQty, sm.unitCode, sm.boxPcs)}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </TD>
+                        </TR>
+                      )}
+                    </Fragment>
                   );
                 })
               )}

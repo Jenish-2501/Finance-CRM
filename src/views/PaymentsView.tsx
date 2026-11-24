@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { PaymentMethod } from '../types/database';
-import { formatINR, roundCurrency, kolkataCalendarDay } from '../utils/calculations';
+import { formatINR, roundCurrency, kolkataCalendarDay, allocateBulkAmount } from '../utils/calculations';
 import {
-  Plus,
+  Layers,
   Search,
   AlertCircle
 } from 'lucide-react';
@@ -17,6 +17,10 @@ interface PaymentsViewProps {
   onOpenInvoice?: (invoiceId: string) => void;
 }
 
+// Payment recording is BULK-FIRST (the only path): money arrives as one
+// milestone and is spread across the customer's selected bills oldest-first.
+// The per-invoice Collect shortcut opens this same modal with that bill
+// pre-ticked. Single-bill entry is just a bulk receipt of one.
 export const PaymentsView: React.FC<PaymentsViewProps> = ({
   initialInvoiceId = null,
   onOpenInvoice
@@ -25,27 +29,24 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const {
     invoicePayments,
     invoices,
-    createInvoicePayment,
+    customers,
+    createBulkInvoicePayment,
     cancelInvoicePayment,
-    getInvoiceOutstanding,
-    getCustomerReturnCredit
+    getInvoiceOutstanding
   } = useAccountingStore();
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [isRecordModalOpen, setIsRecordModalOpen] = useState(Boolean(initialInvoiceId));
-  const [paymentError, setPaymentError] = useState('');
+  const [isBulkOpen, setIsBulkOpen] = useState(false);
+  const [bulkError, setBulkError] = useState('');
 
-  // Payment form state
-  const [formInvoiceId, setFormInvoiceId] = useState<string>(initialInvoiceId || '');
-  const [formAmount, setFormAmount] = useState<number>(0);
-  const [formMethod, setFormMethod] = useState<PaymentMethod>('BANK_TRANSFER');
-  const [formDate, setFormDate] = useState(kolkataCalendarDay(new Date()));
-  const [formReference, setFormReference] = useState('');
-  const [formNotes, setFormNotes] = useState('');
-  // Return credit auto-used inside the payment modal: prefilled with
-  // min(customer's unspent credit, outstanding) when the invoice changes;
-  // cash auto-covers the remainder while the cash field is untouched.
-  const [formUseCredit, setFormUseCredit] = useState(0);
+  // Bulk form state
+  const [bulkCustomerId, setBulkCustomerId] = useState('');
+  const [bulkSelected, setBulkSelected] = useState<Set<string>>(new Set());
+  const [bulkAmount, setBulkAmount] = useState<number>(0);
+  const [bulkMethod, setBulkMethod] = useState<PaymentMethod>('BANK_TRANSFER');
+  const [bulkDate, setBulkDate] = useState(kolkataCalendarDay(new Date()));
+  const [bulkReference, setBulkReference] = useState('');
+  const [bulkNotes, setBulkNotes] = useState('');
 
   const finalizedInvoicesWithOutstanding = Object.values(invoices).filter((i) => {
     if (i.status !== 'FINALIZED') return false;
@@ -53,83 +54,122 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     return outstanding > 0;
   });
 
-  // When selected invoice changes in the payment modal, auto-fill full
-  // remaining outstanding — split into return credit (up to the customer's
-  // unspent balance) and cash for the rest.
-  const handleSelectInvoiceInForm = (invId: string) => {
-    setFormInvoiceId(invId);
-    const { outstanding } = getInvoiceOutstanding(invId);
-    const inv = invoices[invId];
-    const credit = inv ? getCustomerReturnCredit(inv.customer_id) : 0;
-    const useCredit = roundCurrency(Math.min(credit, outstanding));
-    setFormUseCredit(useCredit);
-    setFormAmount(roundCurrency(outstanding - useCredit));
-    setPaymentError('');
+  // Settlement order everywhere in the bulk flow: oldest bill first (by
+  // date, then number) — the order a collector closes them in.
+  const byOldestFirst = (a: (typeof invoices)[string], b: (typeof invoices)[string]) =>
+    a.invoice_date.slice(0, 10).localeCompare(b.invoice_date.slice(0, 10)) ||
+    a.invoice_number.localeCompare(b.invoice_number, undefined, { numeric: true });
+
+  const customersWithDues = Object.values(customers).filter(
+    (c) => c.is_active && finalizedInvoicesWithOutstanding.some((i) => i.customer_id === c.id)
+  );
+  const bulkBills = bulkCustomerId
+    ? finalizedInvoicesWithOutstanding.filter((i) => i.customer_id === bulkCustomerId).sort(byOldestFirst)
+    : [];
+  const bulkSelectedTotal = roundCurrency(
+    bulkBills
+      .filter((i) => bulkSelected.has(i.id))
+      .reduce((s, i) => roundCurrency(s + getInvoiceOutstanding(i.id).outstanding), 0)
+  );
+  // Same FIFO math the store applies on save, so the preview is the truth.
+  const bulkAllocation = allocateBulkAmount(
+    bulkBills
+      .filter((i) => bulkSelected.has(i.id))
+      .map((i) => ({ id: i.id, outstanding: getInvoiceOutstanding(i.id).outstanding })),
+    Number(bulkAmount)
+  );
+
+  const prefillReferenceAndNotes = () => {
+    setBulkReference(`REF-${Math.floor(100000 + Math.random() * 900000)}`);
+    setBulkNotes('Bulk receipt remittance');
   };
 
-  // Editing the credit keeps cash = outstanding − credit as long as the cash
-  // field itself hasn't been hand-edited away from the synced value.
-  const handleUseCreditChange = (val: number) => {
-    const next = roundCurrency(Math.max(0, val));
-    const prev = formUseCredit;
-    setFormUseCredit(next);
-    if (selectedInvOutstanding && formAmount === roundCurrency(selectedInvOutstanding.outstanding - prev)) {
-      setFormAmount(roundCurrency(selectedInvOutstanding.outstanding - next));
-    }
+  const handleOpenBulk = () => {
+    setBulkError('');
+    setBulkCustomerId('');
+    setBulkSelected(new Set());
+    setBulkAmount(0);
+    setBulkMethod('BANK_TRANSFER');
+    setBulkDate(kolkataCalendarDay(new Date()));
+    prefillReferenceAndNotes();
+    setIsBulkOpen(true);
   };
 
-  // Prefill whenever the modal opens or the selected invoice changes — this
-  // also covers the Collect path (initialInvoiceId), which never fires the
-  // select's onChange.
+  // Collect shortcut (Invoices kebab → Collect): open the bulk modal with
+  // THIS bill's customer preselected and the bill pre-ticked, amount =
+  // its outstanding. Re-fires when the shortcut is used while this view
+  // is already mounted.
   useEffect(() => {
-    if (!isRecordModalOpen || !formInvoiceId) return;
-    const { outstanding } = getInvoiceOutstanding(formInvoiceId);
-    const inv = invoices[formInvoiceId];
-    const credit = inv ? getCustomerReturnCredit(inv.customer_id) : 0;
-    const useCredit = roundCurrency(Math.min(credit, outstanding));
-    setFormUseCredit(useCredit);
-    setFormAmount(roundCurrency(outstanding - useCredit));
+    if (!initialInvoiceId) return;
+    const inv = useAccountingStore.getState().invoices[initialInvoiceId];
+    if (!inv || inv.status !== 'FINALIZED') return;
+    const { outstanding } = getInvoiceOutstanding(initialInvoiceId);
+    setBulkError('');
+    setBulkCustomerId(inv.customer_id);
+    setBulkSelected(outstanding > 0 ? new Set([initialInvoiceId]) : new Set());
+    setBulkAmount(outstanding > 0 ? outstanding : 0);
+    setBulkMethod('BANK_TRANSFER');
+    setBulkDate(kolkataCalendarDay(new Date()));
+    prefillReferenceAndNotes();
+    setIsBulkOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRecordModalOpen, formInvoiceId]);
+  }, [initialInvoiceId]);
 
-  const handleOpenRecord = () => {
-    setPaymentError('');
-    const firstInv = finalizedInvoicesWithOutstanding[0];
-    if (firstInv) {
-      handleSelectInvoiceInForm(firstInv.id);
-    } else {
-      setFormInvoiceId('');
-      setFormAmount(0);
-      setFormUseCredit(0);
-    }
-    setFormReference(`REF-${Math.floor(100000 + Math.random() * 900000)}`);
-    setFormNotes('Payment receipt remittance');
-    setIsRecordModalOpen(true);
+  const handleBulkCustomer = (customerId: string) => {
+    setBulkCustomerId(customerId);
+    setBulkSelected(new Set());
+    setBulkAmount(0);
+    setBulkError('');
   };
 
-  const handleSavePayment = (e: React.FormEvent) => {
-    e.preventDefault();
-    setPaymentError('');
+  // Ticking a bill re-syncs the amount toward the selected total — the
+  // common case is "receive exactly what these bills total"; type it down
+  // for a short receipt and the next unpaid bill takes the remainder.
+  const handleBulkToggle = (invId: string, outstanding: number) => {
+    const removing = bulkSelected.has(invId);
+    setBulkSelected((prev) => {
+      const next = new Set(prev);
+      if (removing) next.delete(invId);
+      else next.add(invId);
+      return next;
+    });
+    setBulkAmount((prev) => roundCurrency(removing ? prev - outstanding : prev + outstanding));
+  };
 
-    if (!formInvoiceId) {
-      setPaymentError(t('payments.errNoInvoice'));
+  const handleBulkAll = () => {
+    setBulkSelected(new Set(bulkBills.map((i) => i.id)));
+    setBulkAmount(bulkSelectedTotal);
+  };
+
+  const handleBulkNone = () => {
+    setBulkSelected(new Set());
+    setBulkAmount(0);
+  };
+
+  const handleSaveBulkPayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    setBulkError('');
+    if (!bulkCustomerId) {
+      setBulkError(t('payments.bulkErrNoCustomer'));
       return;
     }
-
-    const res = createInvoicePayment({
-      invoiceId: formInvoiceId,
-      amount: Number(formAmount),
-      paymentMethod: formMethod,
-      referenceNumber: formReference.trim(),
-      notes: formNotes.trim(),
-      paymentDate: new Date(formDate).toISOString(),
-      returnCredit: formUseCredit > 0 ? Number(formUseCredit) : undefined
+    if (bulkSelected.size === 0) {
+      setBulkError(t('payments.bulkErrNoInvoices'));
+      return;
+    }
+    const res = createBulkInvoicePayment({
+      customerId: bulkCustomerId,
+      invoiceIds: [...bulkSelected],
+      amount: Number(bulkAmount),
+      paymentMethod: bulkMethod,
+      referenceNumber: bulkReference.trim(),
+      notes: bulkNotes.trim(),
+      paymentDate: new Date(bulkDate).toISOString()
     });
-
     if (!res.success) {
-      setPaymentError(res.error || t('payments.errFailed'));
+      setBulkError(res.error || t('payments.errFailed'));
     } else {
-      setIsRecordModalOpen(false);
+      setIsBulkOpen(false);
     }
   };
 
@@ -154,11 +194,6 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     );
   });
 
-  const selectedInvOutstanding = formInvoiceId ? getInvoiceOutstanding(formInvoiceId) : null;
-  const selectedCredit = formInvoiceId && invoices[formInvoiceId]
-    ? getCustomerReturnCredit(invoices[formInvoiceId].customer_id)
-    : 0;
-
   return (
     <div className="space-y-6">
       {/* Header & Controls */}
@@ -173,9 +208,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
-            <Button variant="primary" size="md" onClick={handleOpenRecord}>
-              <Plus className="w-3.5 h-3.5" />
-              <span>{t('payments.record')}</span>
+            <Button variant="primary" size="md" onClick={handleOpenBulk}>
+              <Layers className="w-3.5 h-3.5" />
+              <span>{t('payments.bulk')}</span>
             </Button>
           </>
         }
@@ -270,111 +305,127 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         </div>
       </TableShell>
 
-      {/* Record Payment Modal */}
+      {/* Bulk Collection Modal — one receipt amount across several bills */}
       <Modal
-        isOpen={isRecordModalOpen}
-        onClose={() => setIsRecordModalOpen(false)}
-        title={t('payments.modalTitle')}
-        subtitle={t('payments.modalSubtitle')}
+        isOpen={isBulkOpen}
+        onClose={() => setIsBulkOpen(false)}
+        title={t('payments.bulkTitle')}
+        subtitle={t('payments.bulkSubtitle')}
         maxWidth="lg"
       >
-        <form onSubmit={handleSavePayment} className="space-y-4 text-xs">
-          {paymentError && (
+        <form onSubmit={handleSaveBulkPayment} className="space-y-4 text-xs">
+          {bulkError && (
             <Alert tone="destructive">
               <div className="flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{paymentError}</span>
+                <span>{bulkError}</span>
               </div>
             </Alert>
           )}
 
           <div>
-            <Label className="block mb-1">
-              {t('payments.selectInvoice')}
-            </Label>
+            <Label className="block mb-1">{t('payments.bulkCustomer')}</Label>
             <Select
-              value={formInvoiceId}
-              onChange={(e) => handleSelectInvoiceInForm(e.target.value)}
+              value={bulkCustomerId}
+              onChange={(e) => handleBulkCustomer(e.target.value)}
               className="w-full font-mono"
             >
-              <option value="">{t('payments.chooseInvoice')}</option>
-              {finalizedInvoicesWithOutstanding.map((inv) => {
-                const { outstanding } = getInvoiceOutstanding(inv.id);
-                return (
-                  <option key={inv.id} value={inv.id}>
-                    {inv.invoice_number} • {inv.customer_snapshot.customer_name} (Outstanding: {formatINR(outstanding)})
-                  </option>
-                );
-              })}
+              <option value="">{t('payments.bulkChooseCustomer')}</option>
+              {customersWithDues.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.customer_number} • {c.customer_name}
+                </option>
+              ))}
             </Select>
           </div>
 
-          {selectedInvOutstanding && (
-            <div className="p-3 bg-muted border border-border rounded font-mono text-[11px] grid grid-cols-2 gap-2">
-              <div>
-                <span className="text-muted-foreground">{t('payments.invoiceTotal')}</span>{' '}
-                <span className="font-semibold text-foreground">
-                  {formatINR(invoices[formInvoiceId]?.grand_total || 0)}
-                </span>
+          {bulkCustomerId && (
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <Label>{t('payments.bulkBills')}</Label>
+                <div className="flex gap-1">
+                  <Button type="button" variant="ghost" size="sm" onClick={handleBulkAll}>
+                    {t('payments.bulkSelectAll')}
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={handleBulkNone}>
+                    {t('payments.bulkClear')}
+                  </Button>
+                </div>
               </div>
-              <div>
-                <span className="text-muted-foreground">{t('payments.remainingOutstanding')}</span>{' '}
-                <span className="font-bold text-amber-800 dark:text-amber-300">
-                  {formatINR(selectedInvOutstanding.outstanding)}
-                </span>
+              <div className="border border-border rounded max-h-56 overflow-y-auto divide-y divide-border">
+                {bulkBills.length === 0 ? (
+                  <div className="py-6 text-center text-muted-foreground">{t('payments.bulkNoBills')}</div>
+                ) : (
+                  bulkBills.map((inv) => {
+                    const { outstanding } = getInvoiceOutstanding(inv.id);
+                    return (
+                      <label
+                        key={inv.id}
+                        className="flex items-center gap-3 px-3 py-2 cursor-pointer hover:bg-muted/50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={bulkSelected.has(inv.id)}
+                          onChange={() => handleBulkToggle(inv.id, outstanding)}
+                          className="w-4 h-4 accent-emerald-600"
+                        />
+                        <span className="font-mono font-bold">{inv.invoice_number}</span>
+                        <span className="text-muted-foreground">
+                          {new Date(inv.invoice_date).toLocaleDateString()}
+                        </span>
+                        <span className="ml-auto font-mono font-semibold text-amber-800 dark:text-amber-300">
+                          {formatINR(outstanding)}
+                        </span>
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+              <div className="mt-2 font-mono text-[11px] text-right">
+                <span className="text-muted-foreground">{t('payments.bulkSelectedTotal')}: </span>
+                <span className="font-bold text-foreground">{formatINR(bulkSelectedTotal)}</span>
               </div>
             </div>
           )}
 
-          {/* Return credit: auto-used up to the unspent balance, cash covers the rest */}
-          {selectedCredit > 0 && selectedInvOutstanding && (
-            <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded grid grid-cols-2 gap-3">
-              <div className="font-mono text-[11px]">
-                <div className="text-muted-foreground">{t('payments.creditAvailable')}</div>
-                <div className="font-bold text-emerald-700 dark:text-emerald-300">
-                  {formatINR(selectedCredit)}
+          {bulkSelected.size > 0 && bulkAllocation.length > 0 && (
+            <div className="p-3 bg-muted border border-border rounded font-mono text-[11px] space-y-1">
+              <div className="text-muted-foreground">{t('payments.bulkAllocation')}</div>
+              {bulkAllocation.map((a) => (
+                <div key={a.id} className="flex items-center justify-between">
+                  <span>#{invoices[a.id]?.invoice_number}</span>
+                  <span className="flex items-center gap-2">
+                    {formatINR(a.amount)}
+                    <Badge variant={a.fullySettled ? 'success' : 'neutral'}>
+                      {a.fullySettled ? t('payments.bulkClosed') : t('payments.bulkPartial')}
+                    </Badge>
+                  </span>
                 </div>
-              </div>
-              <div>
-                <Label className="block mb-1">{t('payments.useCredit')}</Label>
-                <Input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  max={Math.min(selectedCredit, selectedInvOutstanding.outstanding)}
-                  value={formUseCredit}
-                  onChange={(e) => handleUseCreditChange(Number(e.target.value))}
-                  className="w-full font-mono"
-                />
-              </div>
+              ))}
             </div>
           )}
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <Label className="block mb-1">{t('payments.amount')}</Label>
+              <Label className="block mb-1">{t('payments.bulkAmount')}</Label>
               <Input
                 type="number"
                 step="0.01"
                 min="0"
-                max={selectedInvOutstanding?.outstanding || undefined}
+                max={bulkSelectedTotal || undefined}
                 required
-                value={formAmount}
-                onChange={(e) => setFormAmount(Number(e.target.value))}
+                value={bulkAmount}
+                onChange={(e) => setBulkAmount(Number(e.target.value))}
                 className="w-full font-mono font-bold"
               />
-              <span className="text-[10px] text-muted-foreground">
-                {formUseCredit > 0
-                  ? t('payments.creditCashSplit', { credit: formatINR(formUseCredit), total: formatINR(roundCurrency(Number(formAmount) + Number(formUseCredit))) })
-                  : t('payments.overpayRule')}
-              </span>
+              <span className="text-[10px] text-muted-foreground">{t('payments.bulkShortfall')}</span>
             </div>
 
             <div>
               <Label className="block mb-1">{t('payments.method')}</Label>
               <Select
-                value={formMethod}
-                onChange={(e) => setFormMethod(e.target.value as PaymentMethod)}
+                value={bulkMethod}
+                onChange={(e) => setBulkMethod(e.target.value as PaymentMethod)}
                 className="w-full font-mono"
               >
                 <option value="BANK_TRANSFER">BANK TRANSFER (NEFT/RTGS)</option>
@@ -392,8 +443,8 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
               <Input
                 type="date"
                 required
-                value={formDate}
-                onChange={(e) => setFormDate(e.target.value)}
+                value={bulkDate}
+                onChange={(e) => setBulkDate(e.target.value)}
                 className="w-full font-mono"
               />
             </div>
@@ -403,8 +454,8 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
               <Input
                 type="text"
                 required
-                value={formReference}
-                onChange={(e) => setFormReference(e.target.value)}
+                value={bulkReference}
+                onChange={(e) => setBulkReference(e.target.value)}
                 className="w-full font-mono"
                 placeholder={t('payments.refPh')}
               />
@@ -415,15 +466,15 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
             <Label className="block mb-1">{t('payments.notes')}</Label>
             <Input
               type="text"
-              value={formNotes}
-              onChange={(e) => setFormNotes(e.target.value)}
+              value={bulkNotes}
+              onChange={(e) => setBulkNotes(e.target.value)}
               className="w-full"
               placeholder={t('payments.notesPh')}
             />
           </div>
 
           <div className="flex justify-end gap-2 pt-3 border-t border-border">
-            <Button type="button" variant="secondary" size="sm" onClick={() => setIsRecordModalOpen(false)}>
+            <Button type="button" variant="secondary" size="sm" onClick={() => setIsBulkOpen(false)}>
               {t('common.cancel')}
             </Button>
             <Button type="submit" variant="primary" size="sm">

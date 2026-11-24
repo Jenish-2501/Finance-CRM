@@ -3,6 +3,7 @@ import path from 'path';
 import Database from 'better-sqlite3';
 import { getSqlite, initDatabase, closeDatabase } from '../database/index.js';
 import { getDatabaseFilePath } from '../database/client.js';
+import { ensureSystemDefaults } from './systemSeed.js';
 import { nextBackupPath, pruneBackups } from '../utils/backupPaths.js';
 import { getUserDataDir } from '../utils/appPaths.js';
 import { logger } from '../utils/logger.js';
@@ -12,8 +13,10 @@ export { nextBackupPath, pruneBackups };
 // SQLite-safe backup using VACUUM INTO (transaction-aware snapshot,
 // unlike naive file copy of a live DB under WAL). Backups live outside
 // the active database file: <userData>/backups/app-YYYY-MM-DD-HHmm.sqlite
-export function createBackup(): { ok: boolean; file?: string } {
-  const backupsDir = path.join(getUserDataDir(), 'backups');
+// The directory is injectable so the reset flow can snapshot a caller-supplied
+// userData dir in plain-Node tests (same pattern as restoreDatabaseFromFile).
+export function createBackup(backupsDirArg?: string): { ok: boolean; file?: string } {
+  const backupsDir = backupsDirArg ?? path.join(getUserDataDir(), 'backups');
   fs.mkdirSync(backupsDir, { recursive: true });
 
   const file = nextBackupPath(backupsDir);
@@ -138,4 +141,116 @@ export function restoreDatabaseFromFile(sourceFile: string, userDataDir: string)
     }
     return { ok: false, error: 'RESTORE_FAILED' };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Reset-to-blank. The owner passcode gate lives in the IPC handler; this is
+// the storage half: automatic backup first, then every BUSINESS row is
+// deleted. `auth_settings` (the passcodes) and `_migrations` (schema history)
+// survive, and the system defaults (business settings + the 4 standard UOMs)
+// are re-seeded so the app still boots into a usable blank state.
+// ---------------------------------------------------------------------------
+export const WIPE_TABLES = [
+  'audit_logs',
+  'invoices',
+  'invoice_items',
+  'invoice_allocations',
+  'invoice_payments',
+  'invoice_series',
+  'business_settings',
+  'uoms',
+  'customer_product_prices',
+  'customer_price_history',
+  'customers',
+  'stock_receipts',
+  'stock_receipt_items',
+  'inventory_movements',
+  'customer_inventory_movements',
+  'dispatch_documents',
+  'language_overrides',
+  'products',
+  'product_units',
+  'product_prices'
+] as const;
+
+export interface WipeResult {
+  ok: boolean;
+  /** Path of the backup copy handed to the user (Downloads when available). */
+  file?: string;
+  error?: string;
+}
+
+/** `maruti-backup-before-reset-YYYY-MM-DD-HHmm.sqlite`, uniquified. */
+function resetBackupPath(downloadsDir: string, now: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+  let file = path.join(downloadsDir, `maruti-backup-before-reset-${stamp}.sqlite`);
+  let n = 1;
+  while (fs.existsSync(file)) {
+    file = path.join(downloadsDir, `maruti-backup-before-reset-${stamp}-${n}.sqlite`);
+    n += 1;
+  }
+  return file;
+}
+
+/**
+ * Back up, then wipe all business data. Nothing is deleted unless the backup
+ * (retained under <userDataDir>/backups) and — when a downloads directory is
+ * supplied — the user-facing copy both succeed. `ensureSystemDefaults()`
+ * re-seeds the boot rows (never demo/transactional data).
+ */
+export function wipeAllData(userDataDir: string, downloadsDir?: string, now: Date = new Date()): WipeResult {
+  const backup = createBackup(path.join(userDataDir, 'backups'));
+  if (!backup.ok || !backup.file) {
+    logger.error('database.wipe_backup_failed', {});
+    return { ok: false, error: 'BACKUP_FAILED' };
+  }
+
+  let file = backup.file;
+  if (downloadsDir) {
+    try {
+      fs.mkdirSync(downloadsDir, { recursive: true });
+      file = resetBackupPath(downloadsDir, now);
+      fs.copyFileSync(backup.file, file);
+      logger.info('database.wipe_backup_copied', { file });
+    } catch {
+      logger.error('database.wipe_backup_copy_failed', {});
+      return { ok: false, error: 'BACKUP_COPY_FAILED', file: backup.file };
+    }
+  }
+
+  const sqlite = getSqlite();
+  try {
+    // FK enforcement off so delete order cannot matter; delete order below is
+    // already child-first, but old/partial schemas must never block a reset.
+    sqlite.pragma('foreign_keys = OFF');
+    const wipe = sqlite.transaction(() => {
+      for (const table of WIPE_TABLES) {
+        const exists = sqlite
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(table);
+        if (exists) sqlite.prepare(`DELETE FROM ${table}`).run();
+      }
+    });
+    wipe();
+    logger.info('database.wiped', { userDataDir });
+  } catch {
+    logger.error('database.wipe_failed', {});
+    return { ok: false, error: 'WIPE_FAILED', file };
+  } finally {
+    try {
+      sqlite.pragma('foreign_keys = ON');
+    } catch {
+      // already closed/failed handle — nothing more to restore
+    }
+  }
+
+  try {
+    ensureSystemDefaults();
+  } catch {
+    logger.error('database.wipe_seed_failed', {});
+    return { ok: false, error: 'SEED_FAILED', file };
+  }
+
+  return { ok: true, file };
 }

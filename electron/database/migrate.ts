@@ -22,6 +22,10 @@ import * as m0017 from './migrations/0017_business_logo.js';
 import * as m0018 from './migrations/0018_product_gujarati_name.js';
 import * as m0019 from './migrations/0019_business_gujarati_name.js';
 import * as m0020 from './migrations/0020_return_rate_credit.js';
+import * as m0021 from './migrations/0021_business_order_number.js';
+import * as m0022 from './migrations/0022_business_gst_price_mode.js';
+import * as m0023 from './migrations/0023_cash_memo.js';
+import * as m0024 from './migrations/0024_business_hsn.js';
 
 interface Migration {
   version: number;
@@ -58,6 +62,10 @@ const MIGRATIONS: Migration[] = [
   { version: m0018.version, name: m0018.name, sql: m0018.sql },
   { version: m0019.version, name: m0019.name, sql: m0019.sql },
   { version: m0020.version, name: m0020.name, sql: m0020.sql },
+  { version: m0021.version, name: m0021.name, sql: m0021.sql },
+  { version: m0022.version, name: m0022.name, sql: m0022.sql },
+  { version: m0023.version, name: m0023.name, sql: m0023.sql },
+  { version: m0024.version, name: m0024.name, sql: m0024.sql },
 ];
 
 const MIGRATIONS_TABLE_SQL = `

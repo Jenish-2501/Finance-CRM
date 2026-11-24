@@ -31,7 +31,8 @@ export const ProductsView: React.FC = () => {
     savePieceWeightMapping,
     removePieceWeightMapping,
     customerInventoryMovements,
-    customers
+    customers,
+    businessSettings
   } = useAccountingStore();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -43,7 +44,7 @@ export const ProductsView: React.FC = () => {
   const [newProduct, setNewProduct] = useState({
     product_name: '',
     gujarati_name: '',
-    sku: '',
+    hsn_code: '',
     description: '',
     primary_unit_id: 'uom-pcs',
     initial_price: 100,
@@ -55,6 +56,10 @@ export const ProductsView: React.FC = () => {
   // Gujarati name edit state for the selected (existing) product
   const [guName, setGuName] = useState('');
   const [guMsg, setGuMsg] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+  // HSN edit state for the selected (existing) product
+  const [hsnEdit, setHsnEdit] = useState('');
+  const [hsnMsg, setHsnMsg] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   // Price adjustment form state
   const [newPriceForm, setNewPriceForm] = useState({
@@ -75,7 +80,7 @@ export const ProductsView: React.FC = () => {
     const q = searchQuery.toLowerCase();
     return (
       p.product_name.toLowerCase().includes(q) ||
-      p.sku.toLowerCase().includes(q) ||
+      p.hsn_code?.toLowerCase().includes(q) ||
       (p.gujarati_name ?? '').toLowerCase().includes(q)
     );
   });
@@ -103,7 +108,9 @@ export const ProductsView: React.FC = () => {
     setNewProduct({
       product_name: '',
       gujarati_name: '',
-      sku: `SKU-${Math.floor(1000 + Math.random() * 9000)}`,
+      // HSN prefilled from the business-level default (Settings → Business) —
+      // editable per product. Replaces the old auto-generated SKU entirely.
+      hsn_code: businessSettings.default_hsn_code || '',
       description: '',
       primary_unit_id: 'uom-pcs',
       initial_price: 100,
@@ -117,7 +124,7 @@ export const ProductsView: React.FC = () => {
   const handleCreateProduct = (e: React.FormEvent) => {
     e.preventDefault();
     setCreateError('');
-    if (!newProduct.product_name.trim() || !newProduct.sku.trim()) return;
+    if (!newProduct.product_name.trim()) return;
     if (newProduct.gujarati_name.trim().length > 200) {
       setCreateError(t('products.errGuTooLong'));
       return;
@@ -149,7 +156,7 @@ export const ProductsView: React.FC = () => {
       {
         product_name: newProduct.product_name.trim(),
         gujarati_name: newProduct.gujarati_name.trim() || null,
-        sku: newProduct.sku.trim().toUpperCase(),
+        hsn_code: newProduct.hsn_code.trim(),
         description: newProduct.description.trim(),
         primary_unit_id: newProduct.primary_unit_id,
         is_active: true
@@ -237,6 +244,8 @@ export const ProductsView: React.FC = () => {
   useEffect(() => {
     setGuName(selectedProduct?.gujarati_name ?? '');
     setGuMsg(null);
+    setHsnEdit(selectedProduct?.hsn_code ?? '');
+    setHsnMsg(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedProductId]);
 
@@ -250,6 +259,13 @@ export const ProductsView: React.FC = () => {
     }
     updateProduct(selectedProductId, { gujarati_name: val || null });
     setGuMsg({ kind: 'success', text: t('products.msgGuSaved') });
+  };
+
+  const handleSaveHsn = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProductId) return;
+    updateProduct(selectedProductId, { hsn_code: hsnEdit.trim() || null });
+    setHsnMsg({ kind: 'success', text: t('products.msgHsnSaved') });
   };
 
   const handleSavePieceMapping = (e: React.FormEvent) => {
@@ -345,7 +361,7 @@ export const ProductsView: React.FC = () => {
             <THead>
               <TR className="hover:bg-transparent">
                 <TH scope="col">{t('products.thItem')}</TH>
-                <TH scope="col">{t('products.thSku')}</TH>
+                <TH scope="col">{t('products.thHsn')}</TH>
                 <TH scope="col">{t('products.thUom')}</TH>
                 <TH scope="col" className="text-right">{t('products.thPrice')}</TH>
                 <TH scope="col" className="text-right">{t('products.thStock')}</TH>
@@ -390,7 +406,7 @@ export const ProductsView: React.FC = () => {
                     </TD>
 
                     <TD className="font-mono text-[11px]">
-                      <div className="text-foreground font-semibold">{prod.sku}</div>
+                      <div className="text-foreground font-semibold">{prod.hsn_code || '-'}</div>
                     </TD>
 
                     <TD className="font-mono">
@@ -457,7 +473,7 @@ export const ProductsView: React.FC = () => {
           isOpen={Boolean(selectedProductId)}
           onClose={() => setSelectedProductId(null)}
           title={selectedProduct.product_name}
-          subtitle={t('products.detailSubtitle', { sku: selectedProduct.sku, uom: uoms[selectedProduct.primary_unit_id]?.code || 'PCS' })}
+          subtitle={t('products.detailSubtitle', { hsn: selectedProduct.hsn_code || '-', uom: uoms[selectedProduct.primary_unit_id]?.code || 'PCS' })}
           maxWidth="2xl"
           footer={
             <div className="flex justify-between w-full items-center">
@@ -579,6 +595,31 @@ export const ProductsView: React.FC = () => {
               {guMsg && (
                 <Alert tone={guMsg.kind === 'success' ? 'success' : 'destructive'}>
                   <span className="text-xs">{guMsg.text}</span>
+                </Alert>
+              )}
+            </div>
+
+            {/* HSN code (editable for existing products) — replaces the old SKU */}
+            <div className="border border-border rounded p-3.5 space-y-2.5 bg-muted/40">
+              <form onSubmit={handleSaveHsn} className="flex flex-col sm:flex-row sm:items-end gap-3">
+                <div className="sm:w-72 space-y-1">
+                  <Label>{t('products.fHsn')}</Label>
+                  <Input
+                    type="text"
+                    value={hsnEdit}
+                    onChange={(e) => setHsnEdit(e.target.value)}
+                    placeholder={t('products.fHsnPh')}
+                    className="w-full font-mono"
+                  />
+                  <p className="text-[10px] text-muted-foreground">{t('products.fHsnHint')}</p>
+                </div>
+                <Button type="submit" variant="secondary" size="sm">
+                  {t('common.save')}
+                </Button>
+              </form>
+              {hsnMsg && (
+                <Alert tone={hsnMsg.kind === 'success' ? 'success' : 'destructive'}>
+                  <span className="text-xs">{hsnMsg.text}</span>
                 </Alert>
               )}
             </div>
@@ -772,14 +813,15 @@ export const ProductsView: React.FC = () => {
             </div>
 
             <div>
-              <Label className="mb-1">{t('products.fSku')}</Label>
+              <Label className="mb-1">{t('products.fHsn')}</Label>
               <Input
                 type="text"
-                required
-                value={newProduct.sku}
-                onChange={(e) => setNewProduct({ ...newProduct, sku: e.target.value })}
-                className="w-full p-2 border border-input rounded font-mono uppercase"
+                value={newProduct.hsn_code}
+                onChange={(e) => setNewProduct({ ...newProduct, hsn_code: e.target.value })}
+                className="w-full p-2 border border-input rounded font-mono"
+                placeholder={t('products.fHsnPh')}
               />
+              <p className="text-[10px] text-muted-foreground mt-0.5">{t('products.fHsnDefaultHint')}</p>
             </div>
 
             <div className="col-span-2">

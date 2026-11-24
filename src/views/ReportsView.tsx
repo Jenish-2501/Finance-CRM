@@ -1,276 +1,153 @@
 import React, { useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { formatINR, roundCurrency, toPcsDisplayQty, toDisplayWeight, getCustomerStateCode } from '../utils/calculations';
-import {
-  Download
-} from 'lucide-react';
+import { formatINR, roundCurrency } from '../utils/calculations';
+import { Download, X } from 'lucide-react';
 import { Button, CardHeader, Input, KpiCard, Label, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Well, Tabs } from '../components/ui';
-import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
-import { buildMovementLedgerPdf, docToBase64 } from '../utils/pdfDocuments';
+import { buildPartyPaymentReportPdf, docToBase64 } from '../utils/pdfDocuments';
+import { buildPartyPaymentRows, inRange } from '../utils/partyPayments';
+import { buildGstr1Model, buildGstr1Csv } from '../utils/gstr1';
 import { useT } from '../i18n';
+
+/** '2026-01-31' → '31-01-2026'; empty shows an ellipsis for partial ranges. */
+const dmy = (day: string): string => {
+  if (!day) return '…';
+  const [y, m, d] = day.split('-');
+  return d && m && y ? `${d}-${m}-${y}` : day;
+};
+
+/** Column totals for a GSTR-1 table block — B2B and B2C rows carry the same
+    money fields, so one reduction serves both totals rows. */
+const sumGstr1 = (
+  rows: Array<{ taxableValue: number; cess: number; cgst: number; sgst: number; igst: number }>
+) =>
+  rows.reduce(
+    (acc, r) => ({
+      taxableValue: roundCurrency(acc.taxableValue + r.taxableValue),
+      cess: roundCurrency(acc.cess + r.cess),
+      cgst: roundCurrency(acc.cgst + r.cgst),
+      sgst: roundCurrency(acc.sgst + r.sgst),
+      igst: roundCurrency(acc.igst + r.igst)
+    }),
+    { taxableValue: 0, cess: 0, cgst: 0, sgst: 0, igst: 0 }
+  );
 
 export const ReportsView: React.FC = () => {
   const { t } = useT();
   const {
     invoices,
+    invoiceItems,
     invoicePayments,
     customers,
-    products,
-    uoms,
-    productUnits,
-    customerInventoryMovements,
-    getCurrentCompanyStock,
-    getPieceWeightMapping,
     businessSettings
   } = useAccountingStore();
 
-  const [activeReport, setActiveReport] = useState<
-    'sales' | 'receivables' | 'payments' | 'gst' | 'inventory' | 'consignments' | 'movements'
-  >('sales');
+  const [activeReport, setActiveReport] = useState<'partyPayments' | 'gst'>('partyPayments');
+  const [partyFrom, setPartyFrom] = useState('');
+  const [partyTo, setPartyTo] = useState('');
+  const [gstFrom, setGstFrom] = useState('');
+  const [gstTo, setGstTo] = useState('');
 
-  const allInvoices = Object.values(invoices);
-  const finalizedInvoices = allInvoices.filter((i) => i.status === 'FINALIZED');
-  const activePayments = Object.values(invoicePayments).filter((p) => p.status === 'ACTIVE');
+  const finalizedInvoices = Object.values(invoices).filter((i) => i.status === 'FINALIZED');
 
-  // CSV Export utility
-  const exportToCSV = (filename: string, headers: string[], rows: (string | number)[][]) => {
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(','))].join(
-        '\n'
-      );
-    const encodedUri = encodeURI(csvContent);
-    if (window.electronAPI) {
-      // Strip out the URI prefix before sending raw CSV to Electron FS
-      window.electronAPI.files.saveCSV(`${filename}.csv`, csvContent.replace('data:text/csv;charset=utf-8,', ''));
-    } else {
-      const link = document.createElement('a');
-      link.setAttribute('href', encodedUri);
-      link.setAttribute('download', `${filename}.csv`);
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-    }
-  };
-
-  // 1. Sales Summary & Register
-  const handleExportSales = () => {
-    const headers = ['Invoice #', 'Date', 'Customer', 'Taxable (INR)', 'CGST', 'SGST', 'IGST', 'Grand Total (INR)', 'Status'];
-    const rows = finalizedInvoices.map((inv) => [
-      inv.invoice_number,
-      new Date(inv.invoice_date).toLocaleDateString(),
-      inv.customer_snapshot.customer_name,
-      inv.taxable_amount,
-      inv.cgst,
-      inv.sgst,
-      inv.igst,
-      inv.grand_total,
-      inv.status
-    ]);
-    exportToCSV('sales_register_report', headers, rows);
-  };
-
-  // 2. Receivables
-  const receivablesData = Object.values(customers).map((cust) => {
-    const custInvoices = finalizedInvoices.filter((i) => i.customer_id === cust.id);
-    const totalBilled = custInvoices.reduce((sum, i) => sum + i.grand_total, 0);
-    const totalPaid = activePayments
-      .filter((p) => {
-        const inv = invoices[p.invoice_id];
-        return inv && inv.customer_id === cust.id;
-      })
-      .reduce((sum, p) => sum + p.amount, 0);
-    const outstanding = Math.max(0, roundCurrency(totalBilled - totalPaid));
-    return {
-      customerId: cust.id,
-      customerName: cust.customer_name,
-      city: cust.city,
-      state: cust.state,
-      totalBilled,
-      totalPaid,
-      outstanding
-    };
+  // Party payment report — ONE shared row model (src/utils/partyPayments.ts)
+  // for the table and the PDF. Ranged: bills by invoice_date, collections by
+  // payment_date inside the window (old dues settled inside the window count
+  // as collected — the balance is then the period net). All-time: true
+  // outstanding with per-bill clamping.
+  const partyRanged = Boolean(partyFrom || partyTo);
+  const partyRows = buildPartyPaymentRows({
+    customers, invoices, payments: invoicePayments,
+    from: partyFrom || undefined, to: partyTo || undefined
   });
+  const partyPeriodLabel = partyRanged ? `${dmy(partyFrom)} to ${dmy(partyTo)}` : '';
 
-  const handleExportReceivables = () => {
-    const headers = ['Customer', 'City', 'State', 'Total Billed (INR)', 'Total Collected (INR)', 'Outstanding Balance (INR)'];
-    const rows = receivablesData.map((r) => [
-      r.customerName,
-      r.city,
-      r.state,
-      r.totalBilled,
-      r.totalPaid,
-      r.outstanding
-    ]);
-    exportToCSV('receivables_report', headers, rows);
-  };
-
-  // 3. GST Tax Summary
-  const totalTaxable = finalizedInvoices.reduce((s, i) => s + i.taxable_amount, 0);
-  const totalCGST = finalizedInvoices.reduce((s, i) => s + i.cgst, 0);
-  const totalSGST = finalizedInvoices.reduce((s, i) => s + i.sgst, 0);
-  const totalIGST = finalizedInvoices.reduce((s, i) => s + i.igst, 0);
-  const totalTaxCollected = roundCurrency(totalCGST + totalSGST + totalIGST);
-
-  // 4. Customer Movement Ledger (deliveries + returns for one customer).
-  const [movCustomerId, setMovCustomerId] = useState('cust-1');
-  const [movFrom, setMovFrom] = useState('');
-  const [movTo, setMovTo] = useState('');
-  const [movBusy, setMovBusy] = useState(false);
-  const effectiveMovCustomerId = firstCustomerId(customers, movCustomerId);
-  const movCustomer = customers[effectiveMovCustomerId];
-
-  interface MovLedgerRow {
-    id: string;
-    date: string;
-    docNo: string;
-    isReturn: boolean;
-    productId: string;
-    productName: string;
-    signedQty: number;
-    unitCode: string;
-    isPcs: boolean;
-    signedGrams: number | null;
-  }
-  const movRows: MovLedgerRow[] = Object.values(customerInventoryMovements)
-    .filter((m) => {
-      if (m.customer_id !== effectiveMovCustomerId) return false;
-      if (m.movement_type !== 'DISPATCH' && m.movement_type !== 'RETURN') return false;
-      const day = (m.movement_date || '').slice(0, 10);
-      if (movFrom && day < movFrom) return false;
-      if (movTo && day > movTo) return false;
-      return true;
-    })
-    .sort((a, b) => new Date(a.movement_date).getTime() - new Date(b.movement_date).getTime())
-    .map((m) => {
-      const isReturn = m.movement_type === 'RETURN';
-      const signedQty = roundCurrency(isReturn ? -m.quantity : m.quantity);
-      const mapping = getPieceWeightMapping(m.product_id);
-      const isPcs = !!mapping && m.unit_id === mapping.pcsUnitId;
-      const signedGrams = isPcs ? roundCurrency(signedQty * mapping!.gramsPerPiece) : null;
-      return {
-        id: m.id,
-        date: m.movement_date,
-        docNo: m.reference_id,
-        isReturn,
-        productId: m.product_id,
-        productName: products[m.product_id]?.product_name || m.product_id,
-        signedQty,
-        unitCode: uoms[m.unit_id]?.code || '',
-        isPcs,
-        signedGrams
-      };
+  const handleDownloadPartyPaymentsPdf = () => {
+    const doc = buildPartyPaymentReportPdf({
+      business: businessSettings,
+      logoDataUrl: businessSettings.logo_data ?? undefined,
+      reportDate: new Date().toLocaleDateString('en-GB').replace(/\//g, '-'),
+      ...(partyRanged ? { periodLabel: partyPeriodLabel } : {}),
+      rows: partyRows
     });
-
-  interface MovLedgerTotal {
-    productId: string;
-    productName: string;
-    unitCode: string;
-    dispatched: number;
-    returned: number;
-    net: number;
-    netGrams: number | null;
-  }
-  const movTotals: MovLedgerTotal[] = (() => {
-    const byKey = new Map<string, MovLedgerTotal & { gramsPerPiece: number | null }>();
-    for (const r of movRows) {
-      const key = `${r.productId}::${r.unitCode}`;
-      let t = byKey.get(key);
-      if (!t) {
-        const prod = products[r.productId];
-        const mapping = getPieceWeightMapping(r.productId);
-        t = {
-          productId: r.productId,
-          productName: prod?.product_name || r.productId,
-          unitCode: r.unitCode,
-          dispatched: 0,
-          returned: 0,
-          net: 0,
-          netGrams: null,
-          gramsPerPiece: r.isPcs && mapping ? mapping.gramsPerPiece : null
-        };
-        byKey.set(key, t);
-      }
-      if (r.signedQty >= 0) t.dispatched = roundCurrency(t.dispatched + r.signedQty);
-      else t.returned = roundCurrency(t.returned - r.signedQty);
-      t.net = roundCurrency(t.dispatched - t.returned);
-      t.netGrams = t.gramsPerPiece !== null ? roundCurrency(t.net * t.gramsPerPiece) : null;
+    const filename = partyRanged
+      ? `Party-Payment-Report-${partyFrom || 'start'}-to-${partyTo || 'end'}.pdf`
+      : `Party-Payment-Report-${new Date().toISOString().slice(0, 10)}.pdf`;
+    if (window.electronAPI?.files?.savePDFBytes) {
+      void window.electronAPI.files.savePDFBytes(filename, docToBase64(doc));
+      return;
     }
-    return [...byKey.values()]
-      .map(({ gramsPerPiece: _g, ...rest }) => rest)
-      .sort((a, b) => a.productName.localeCompare(b.productName));
-  })();
+    doc.save(filename);
+  };
 
-  const movPeriodLabel =
-    movFrom || movTo ? `${movFrom || '…'} to ${movTo || '…'}` : 'All time';
+  // GST / GSTR-1 — the same FINALIZED bills, filtered by invoice date, laid
+  // out the way the GST portal's GSTR-1 tables take entry (B2B invoice+rate
+  // rows; B2C rate-wise summary for unregistered parties).
+  const gstRanged = Boolean(gstFrom || gstTo);
+  const gstInvoices = finalizedInvoices.filter((i) => inRange(i.invoice_date, { from: gstFrom, to: gstTo }));
+  const gstr1 = buildGstr1Model({
+    invoices: gstInvoices,
+    invoiceItems,
+    from: gstFrom || undefined,
+    to: gstTo || undefined
+  });
+  // Cash sales settled at the counter — real money, deliberately outside the
+  // return. Shown as an info count so the GST numbers stay GST-only.
+  const cashMemos = gstInvoices.filter((i) => i.document_type === 'CASH_MEMO');
+  const cashMemoTotal = roundCurrency(cashMemos.reduce((s, i) => s + i.grand_total, 0));
+  const gstPeriodLabel = gstRanged ? `${dmy(gstFrom)} to ${dmy(gstTo)}` : '';
+  const b2bSums = sumGstr1(gstr1.b2b);
+  const b2cSums = sumGstr1(gstr1.b2c);
+  const hsnSums = sumGstr1(gstr1.hsn);
+  const hsnQtyTotal = roundCurrency(gstr1.hsn.reduce((s, r) => s + r.quantity, 0));
 
-  const handleExportMovements = () => {
-    const headers = ['Date', 'Challan / Slip No.', 'Type', 'Product', 'Quantity', 'Unit', 'Weight'];
-    const rows = movRows.map((r) => {
-      const w = r.signedGrams !== null ? toDisplayWeight(Math.abs(r.signedGrams)) : null;
-      return [
-        new Date(r.date).toLocaleDateString(),
-        r.docNo,
-        r.isReturn ? t('reports.movReturn') : t('reports.movDelivery'),
-        r.productName,
-        r.signedQty,
-        r.unitCode,
-        w ? `${r.signedGrams! < 0 ? '-' : ''}${w.qty} ${w.unit}` : ''
-      ];
+  const handleDownloadGstr1Csv = () => {
+    const { filename, content } = buildGstr1Csv(gstr1, {
+      businessName: businessSettings.business_name,
+      gstin: businessSettings.gst_number,
+      periodLabel: gstRanged ? `${dmy(gstFrom)} to ${dmy(gstTo)}` : 'All time',
+      from: gstFrom || undefined,
+      to: gstTo || undefined,
+      cashMemos: { count: cashMemos.length, total: cashMemoTotal }
     });
-    const custNo = movCustomer?.customer_number || effectiveMovCustomerId;
-    exportToCSV(`movement_ledger_${custNo}_${movFrom || 'all'}_${movTo || 'all'}`, headers, rows);
+    if (window.electronAPI?.files?.saveCSV) {
+      void window.electronAPI.files.saveCSV(filename, content);
+      return;
+    }
+    const link = document.createElement('a');
+    link.setAttribute('href', 'data:text/csv;charset=utf-8,' + encodeURIComponent(content));
+    link.setAttribute('download', filename);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
-  const handleDownloadMovementsPdf = async () => {
-    if (movBusy || movRows.length === 0) return;
-    setMovBusy(true);
-    try {
-      const custLabel = movCustomer
-        ? `${movCustomer.customer_name} (${movCustomer.city || ''}${movCustomer.state ? `, ${movCustomer.state}` : ''})`
-        : effectiveMovCustomerId;
-      const doc = buildMovementLedgerPdf({
-        business: businessSettings,
-        logoDataUrl: businessSettings.logo_data ?? undefined,
-        customerGujaratiName: movCustomer?.gujarati_name?.trim() || undefined,
-        customerName: movCustomer?.customer_name || effectiveMovCustomerId,
-        customerMeta: custLabel,
-        periodLabel: movPeriodLabel,
-        rows: movRows.map((r) => {
-          const w = r.signedGrams !== null ? toDisplayWeight(Math.abs(r.signedGrams)) : null;
-          const sign = r.signedQty < 0 ? '-' : '+';
-          return {
-            date: new Date(r.date).toLocaleDateString(),
-            docNo: r.docNo,
-            type: r.isReturn ? t('reports.movReturn') : t('reports.movDelivery'),
-            productName: r.productName,
-            qty: `${sign}${Math.abs(r.signedQty)}`,
-            unitCode: r.unitCode,
-            weight: w ? `${r.signedGrams! < 0 ? '-' : ''}${w.qty} ${w.unit}` : '-'
-          };
-        }),
-        totals: movTotals.map((x) => {
-          const w = x.netGrams !== null ? toDisplayWeight(Math.abs(x.netGrams)) : null;
-          return {
-            productName: x.productName,
-            dispatched: `${x.dispatched}`,
-            returned: `${x.returned}`,
-            net: `${x.net}`,
-            unitCode: x.unitCode,
-            netWeight: w ? `${x.netGrams! < 0 ? '-' : ''}${w.qty} ${w.unit}` : '-'
-          };
-        })
-      });
-      const filename = `Movement-Ledger-${movCustomer?.customer_number || effectiveMovCustomerId}-${movFrom || 'all'}-${movTo || 'all'}.pdf`;
-      if (!window.electronAPI?.files?.savePDFBytes) {
-        doc.save(filename);
-        return;
-      }
-      await window.electronAPI.files.savePDFBytes(filename, docToBase64(doc));
-    } finally {
-      setMovBusy(false);
-    }
-  };
+  const totalTaxCollected = roundCurrency(gstr1.totals.cgst + gstr1.totals.sgst + gstr1.totals.igst);
+
+  // Shared little date-range bar (own state per report).
+  const RangeBar: React.FC<{
+    from: string; to: string;
+    setFrom: (v: string) => void; setTo: (v: string) => void;
+  }> = ({ from, to, setFrom, setTo }) => (
+    <div className="no-print flex flex-wrap items-end gap-3 p-3 bg-muted border border-input rounded-lg">
+      <div>
+        <Label className="mb-1">{t('reports.rangeFrom')}</Label>
+        <Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-40 font-mono" />
+      </div>
+      <div>
+        <Label className="mb-1">{t('reports.rangeTo')}</Label>
+        <Input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-40 font-mono" />
+      </div>
+      {(from || to) && (
+        <Button variant="secondary" size="sm" onClick={() => { setFrom(''); setTo(''); }}>
+          <X className="w-3.5 h-3.5" />
+          <span>{t('reports.rangeClear')}</span>
+        </Button>
+      )}
+      <div className="text-[11px] font-mono text-muted-foreground pb-2.5">
+        {(from || to) ? `${dmy(from)} → ${dmy(to)}` : t('reports.rangeAll')}
+      </div>
+    </div>
+  );
 
   return (
     <div className="space-y-6">
@@ -280,32 +157,17 @@ export const ReportsView: React.FC = () => {
         subtitle={t('reports.subtitle')}
         actions={
           <>
-            {activeReport === 'sales' && (
-              <Button variant="primary" size="sm" onClick={handleExportSales}>
+            {activeReport === 'partyPayments' && (
+              <Button variant="primary" size="sm" onClick={handleDownloadPartyPaymentsPdf}>
                 <Download className="w-3.5 h-3.5" />
-                <span>{t('reports.exportSales')}</span>
+                <span>{t('reports.partyDownloadPdf')}</span>
               </Button>
             )}
-            {activeReport === 'receivables' && (
-              <Button variant="primary" size="sm" onClick={handleExportReceivables}>
+            {activeReport === 'gst' && (
+              <Button variant="primary" size="sm" onClick={handleDownloadGstr1Csv}>
                 <Download className="w-3.5 h-3.5" />
-                <span>{t('reports.exportReceivables')}</span>
+                <span>{t('reports.gstDownloadCsv')}</span>
               </Button>
-            )}
-            {activeReport === 'movements' && (
-              <>
-                <Button variant="primary" size="sm" onClick={handleExportMovements} disabled={movRows.length === 0}>
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{t('reports.movExportCsv')}</span>
-                </Button>
-                <Button variant="secondary" size="sm" onClick={() => void handleDownloadMovementsPdf()} disabled={movBusy || movRows.length === 0}>
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{t('printBar.downloadPdf')}</span>
-                </Button>
-                <Button variant="secondary" size="sm" onClick={() => window.print()} disabled={movRows.length === 0}>
-                  <span>{t('printBar.print')}</span>
-                </Button>
-              </>
             )}
           </>
         }
@@ -315,328 +177,305 @@ export const ReportsView: React.FC = () => {
       <Tabs
         ariaLabel={t('reports.tabsLabel')}
         activeId={activeReport}
-        onSelect={(id) => setActiveReport(id as 'sales' | 'receivables' | 'gst' | 'inventory' | 'consignments' | 'movements')}
+        onSelect={(id) => setActiveReport(id as 'partyPayments' | 'gst')}
         tabs={[
-          { id: 'sales', label: t('reports.tabSales') },
-          { id: 'receivables', label: t('reports.tabReceivables') },
+          { id: 'partyPayments', label: t('reports.tabPartyPayments') },
           { id: 'gst', label: t('reports.tabGst') },
-          { id: 'inventory', label: t('reports.tabInventory') },
-          { id: 'consignments', label: t('reports.tabConsignments') },
-          { id: 'movements', label: t('reports.tabMovements') },
         ]}
       />
 
-      {/* Report 1: Sales & Invoice Register */}
-      {activeReport === 'sales' && (
-        <TableShell>
-          <CardHeader>
-            <span className="font-bold text-foreground uppercase tracking-wide text-xs">
-              {t('reports.salesTitle', { count: finalizedInvoices.length })}
-            </span>
-            <div className="font-mono text-muted-foreground text-xs">
-              {t('reports.salesVolume')}{' '}
-              <span className="font-bold text-foreground">
-                {formatINR(finalizedInvoices.reduce((s, i) => s + i.grand_total, 0))}
+      {/* Report 1: Party Payment Report — every active party's collections */}
+      {activeReport === 'partyPayments' && (
+        <>
+          <RangeBar from={partyFrom} to={partyTo} setFrom={setPartyFrom} setTo={setPartyTo} />
+
+          <TableShell>
+            <CardHeader>
+              <span className="font-bold text-foreground uppercase tracking-wide text-xs">
+                {t('reports.partyTitle', { count: partyRows.length })}
+                {partyRanged && (
+                  <span className="normal-case font-mono text-muted-foreground"> — {partyPeriodLabel}</span>
+                )}
               </span>
-            </div>
-          </CardHeader>
+              <div className="font-mono text-muted-foreground text-xs">
+                {t('reports.partyOutstanding')}{' '}
+                <span className={`font-bold ${partyRows.reduce((s, r) => s + r.balance, 0) > 0 ? 'text-amber-800 dark:text-amber-300' : 'text-emerald-800 dark:text-emerald-300'}`}>
+                  {formatINR(roundCurrency(partyRows.reduce((s, r) => s + r.balance, 0)))}
+                </span>
+              </div>
+            </CardHeader>
 
-          <div className="overflow-x-auto">
-            <Table className="text-left border-collapse">
-            <caption className="sr-only">{t('reports.salesCaption')}</caption>
-            <THead>
-              <TR className="hover:bg-transparent">
-                <TH scope="col">{t('reports.thInvoice')}</TH>
-                  <TH scope="col">{t('reports.thDate')}</TH>
+            <div className="overflow-x-auto">
+              <Table className="text-left border-collapse">
+              <caption className="sr-only">{t('reports.partyCaption')}</caption>
+              <THead>
+                <TR className="hover:bg-transparent">
                   <TH scope="col">{t('reports.thCustomer')}</TH>
-                  <TH scope="col" className="text-right">{t('reports.thTaxable')}</TH>
-                  <TH scope="col" className="text-right">{t('reports.thCgst')}</TH>
-                  <TH scope="col" className="text-right">{t('reports.thSgst')}</TH>
-                  <TH scope="col" className="text-right">{t('reports.thIgst')}</TH>
-                  <TH scope="col" className="text-right px-4">{t('reports.thGrand')}</TH>
-              </TR>
-            </THead>
-            <TBody className="font-mono text-[11px]">
-                {finalizedInvoices.map((inv) => (
-                  <TR key={inv.id}>
-                    <TD className="font-bold">{inv.invoice_number}</TD>
-                    <TD className="text-muted-foreground">
-                      {new Date(inv.invoice_date).toLocaleDateString()}
-                    </TD>
-                    <TD className="font-sans font-semibold">
-                      {inv.customer_snapshot.customer_name}
-                    </TD>
-                    <TD className="text-right">{formatINR(inv.taxable_amount)}</TD>
-                    <TD className="text-right text-muted-foreground">{formatINR(inv.cgst)}</TD>
-                    <TD className="text-right text-muted-foreground">{formatINR(inv.sgst)}</TD>
-                    <TD className="text-right text-muted-foreground">{formatINR(inv.igst)}</TD>
-                    <TD className="text-right font-bold">{formatINR(inv.grand_total)}</TD>
-                  </TR>
-                ))}
-              </TBody>
-            </Table>
-          </div>
-        </TableShell>
-      )}
-
-      {/* Report 2: Receivables Summary */}
-      {activeReport === 'receivables' && (
-        <TableShell>
-          <div className="overflow-x-auto">
-            <Table className="text-left border-collapse">
-            <caption className="sr-only">{t('reports.receivablesCaption')}</caption>
-            <THead>
-              <TR className="hover:bg-transparent">
-                <TH scope="col">{t('reports.thCustomer')}</TH>
-                  <TH scope="col">{t('reports.thLocation')}</TH>
+                  <TH scope="col">{t('reports.thMobile')}</TH>
+                  <TH scope="col" className="text-right">{t('reports.partyBills')}</TH>
                   <TH scope="col" className="text-right">{t('reports.thBilled')}</TH>
                   <TH scope="col" className="text-right">{t('reports.thCollected')}</TH>
                   <TH scope="col" className="text-right px-4">{t('reports.thNet')}</TH>
-              </TR>
-            </THead>
-            <TBody>
-                {receivablesData.map((row) => (
+                </TR>
+              </THead>
+              <TBody>
+                {partyRows.map((row) => (
                   <TR key={row.customerId}>
-                    <TD className="font-semibold">{row.customerName}</TD>
-                    <TD className="text-muted-foreground font-mono text-[11px]">
-                      {row.city}, {row.state}
+                    <TD className="font-semibold">
+                      {row.customerName}
+                      <span className="block text-[11px] text-muted-foreground font-mono">{row.customerNumber}</span>
                     </TD>
-                    <TD className="text-right font-mono">
-                      {formatINR(row.totalBilled)}
-                    </TD>
+                    <TD className="font-mono text-[11px]">{row.mobile || '-'}</TD>
+                    <TD className="text-right font-mono">{row.billCount}</TD>
+                    <TD className="text-right font-mono">{formatINR(row.totalBilled)}</TD>
                     <TD className="text-right font-mono text-emerald-800 dark:text-emerald-300">
                       {formatINR(row.totalPaid)}
                     </TD>
                     <TD className="text-right font-mono font-bold text-sm">
-                      <span className={row.outstanding > 0 ? 'text-amber-800 dark:text-amber-300' : 'text-emerald-800 dark:text-emerald-300'}>
-                        {formatINR(row.outstanding)}
+                      <span className={row.balance > 0 ? 'text-amber-800 dark:text-amber-300' : 'text-emerald-800 dark:text-emerald-300'}>
+                        {formatINR(row.balance)}
                       </span>
                     </TD>
                   </TR>
                 ))}
               </TBody>
-            </Table>
-          </div>
-        </TableShell>
+              </Table>
+            </div>
+          </TableShell>
+        </>
       )}
 
-      {/* Report 3: GST Tax Summary */}
+      {/* Report 2: GST / GSTR-1 */}
       {activeReport === 'gst' && (
         <div className="space-y-6">
+          <RangeBar from={gstFrom} to={gstTo} setFrom={setGstFrom} setTo={setGstTo} />
+
           <div className="grid grid-cols-4 gap-4">
-            <KpiCard label={t('reports.kpiTaxable')} value={formatINR(totalTaxable)} />
-            <KpiCard label={t('reports.kpiCgst')} value={formatINR(totalCGST)} />
-            <KpiCard label={t('reports.kpiSgst')} value={formatINR(totalSGST)} />
+            <KpiCard label={t('reports.kpiTaxable')} value={formatINR(gstr1.totals.taxable)} />
+            <KpiCard label={t('reports.kpiCgst')} value={formatINR(gstr1.totals.cgst)} />
+            <KpiCard label={t('reports.kpiSgst')} value={formatINR(gstr1.totals.sgst)} />
             <KpiCard
               label={t('reports.kpiIgst')}
-              value={formatINR(totalIGST)}
+              value={formatINR(gstr1.totals.igst)}
               tone="info"
               valueClassName="text-sky-800 dark:text-sky-300"
             />
           </div>
 
+          {/* B2B — Table 4: one row per invoice and rate. Every column the
+              CSV carries, so the client reads the return without opening it. */}
+          <TableShell>
+            <CardHeader>
+              <span className="font-bold text-foreground uppercase tracking-wide text-xs">
+                {t('reports.gstB2bTitle')}
+                {gstRanged && (
+                  <span className="normal-case font-mono text-muted-foreground"> — {gstPeriodLabel}</span>
+                )}
+              </span>
+            </CardHeader>
+            <div className="overflow-x-auto">
+              <Table className="text-left border-collapse">
+                <caption className="sr-only">{t('reports.gstB2bTitle')}</caption>
+                <THead>
+                  <TR className="hover:bg-transparent">
+                    <TH scope="col">{t('reports.gstThGstin')}</TH>
+                    <TH scope="col">{t('reports.gstThReceiver')}</TH>
+                    <TH scope="col">{t('reports.gstThInvNo')}</TH>
+                    <TH scope="col">{t('reports.gstThInvDate')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThInvValue')}</TH>
+                    <TH scope="col">{t('reports.gstThPos')}</TH>
+                    <TH scope="col">{t('reports.gstThRevCharge')}</TH>
+                    <TH scope="col">{t('reports.gstThInvType')}</TH>
+                    <TH scope="col">{t('reports.gstThHsn')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThRate')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThTaxable')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThCess')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thCgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thSgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thIgst')}</TH>
+                  </TR>
+                </THead>
+                <TBody>
+                  {gstr1.b2b.length === 0 ? (
+                    <TR>
+                      <TD colSpan={15} className="text-center text-muted-foreground">{t('reports.gstNoRows')}</TD>
+                    </TR>
+                  ) : (
+                    <>
+                      {gstr1.b2b.map((r, i) => (
+                        <TR key={`${r.invoiceNumber}-${r.rate}-${i}`}>
+                          <TD className="font-mono text-[11px]">{r.gstin}</TD>
+                          <TD className="font-semibold">{r.receiverName}</TD>
+                          <TD className="font-mono text-[11px]">{r.invoiceNumber}</TD>
+                          <TD className="font-mono text-[11px]">{r.invoiceDate}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.invoiceValue)}</TD>
+                          <TD>{r.placeOfSupply}</TD>
+                          {/* 'N' / 'Regular' are the portal's own values — the CSV
+                              writes them literally, so the UI shows them as-is. */}
+                          <TD className="text-center">N</TD>
+                          <TD>Regular</TD>
+                          <TD className="font-mono text-[11px]">{r.hsn || '—'}</TD>
+                          <TD className="text-right font-mono text-[11px]">{r.rate}%</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.taxableValue)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.cess)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.cgst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.sgst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.igst)}</TD>
+                        </TR>
+                      ))}
+                      <TR className="font-bold bg-muted/50">
+                        <TD colSpan={10} className="text-right">{t('reports.gstTotal')}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2bSums.taxableValue)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2bSums.cess)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2bSums.cgst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2bSums.sgst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2bSums.igst)}</TD>
+                      </TR>
+                    </>
+                  )}
+                </TBody>
+              </Table>
+            </div>
+          </TableShell>
+
+          {/* B2C — Table 7: rate-wise summary per place of supply for the
+              unregistered parties (the portal takes no invoice detail there). */}
+          <TableShell>
+            <CardHeader>
+              <span className="font-bold text-foreground uppercase tracking-wide text-xs">
+                {t('reports.gstB2cTitle')}
+                {gstRanged && (
+                  <span className="normal-case font-mono text-muted-foreground"> — {gstPeriodLabel}</span>
+                )}
+              </span>
+            </CardHeader>
+            <div className="overflow-x-auto">
+              <Table className="text-left border-collapse">
+                <caption className="sr-only">{t('reports.gstB2cTitle')}</caption>
+                <THead>
+                  <TR className="hover:bg-transparent">
+                    <TH scope="col">{t('reports.gstThPos')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThRate')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThTaxable')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThCess')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thCgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thSgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thIgst')}</TH>
+                  </TR>
+                </THead>
+                <TBody>
+                  {gstr1.b2c.length === 0 ? (
+                    <TR>
+                      <TD colSpan={7} className="text-center text-muted-foreground">{t('reports.gstNoRows')}</TD>
+                    </TR>
+                  ) : (
+                    <>
+                      {gstr1.b2c.map((r, i) => (
+                        <TR key={`${r.placeOfSupply}-${r.rate}-${i}`}>
+                          <TD>{r.placeOfSupply}</TD>
+                          <TD className="text-right font-mono text-[11px]">{r.rate}%</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.taxableValue)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.cess)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.cgst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.sgst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.igst)}</TD>
+                        </TR>
+                      ))}
+                      <TR className="font-bold bg-muted/50">
+                        <TD colSpan={2} className="text-right">{t('reports.gstTotal')}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2cSums.taxableValue)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2cSums.cess)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2cSums.cgst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2cSums.sgst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(b2cSums.igst)}</TD>
+                      </TR>
+                    </>
+                  )}
+                </TBody>
+              </Table>
+            </div>
+          </TableShell>
+
+          {/* HSN — Table 12: HSN × rate × unit totals, the block the portal
+              asks for separately. The CSV carries the same rows. */}
+          <TableShell>
+            <CardHeader>
+              <span className="font-bold text-foreground uppercase tracking-wide text-xs">
+                {t('reports.gstHsnTitle')}
+                {gstRanged && (
+                  <span className="normal-case font-mono text-muted-foreground"> — {gstPeriodLabel}</span>
+                )}
+              </span>
+            </CardHeader>
+            <div className="overflow-x-auto">
+              <Table className="text-left border-collapse">
+                <caption className="sr-only">{t('reports.gstHsnTitle')}</caption>
+                <THead>
+                  <TR className="hover:bg-transparent">
+                    <TH scope="col">{t('reports.gstThHsn')}</TH>
+                    <TH scope="col">{t('reports.gstThDesc')}</TH>
+                    <TH scope="col">{t('reports.gstThUqc')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThQty')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThRate')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThTaxable')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thIgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thCgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.thSgst')}</TH>
+                    <TH scope="col" className="text-right">{t('reports.gstThCess')}</TH>
+                  </TR>
+                </THead>
+                <TBody>
+                  {gstr1.hsn.length === 0 ? (
+                    <TR>
+                      <TD colSpan={10} className="text-center text-muted-foreground">{t('reports.gstNoRows')}</TD>
+                    </TR>
+                  ) : (
+                    <>
+                      {gstr1.hsn.map((r, i) => (
+                        <TR key={`${r.hsn}-${r.rate}-${r.uqc}-${i}`}>
+                          <TD className="font-mono text-[11px]">{r.hsn || '—'}</TD>
+                          <TD className="text-[11px]">{r.description || '—'}</TD>
+                          <TD className="font-mono text-[11px]">{r.uqc}</TD>
+                          <TD className="text-right font-mono text-[11px]">{r.quantity}</TD>
+                          <TD className="text-right font-mono text-[11px]">{r.rate}%</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.taxableValue)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.igst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.cgst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.sgst)}</TD>
+                          <TD className="text-right font-mono text-[11px]">{formatINR(r.cess)}</TD>
+                        </TR>
+                      ))}
+                      <TR className="font-bold bg-muted/50">
+                        <TD colSpan={3} className="text-right">{t('reports.gstTotal')}</TD>
+                        <TD className="text-right font-mono text-[11px]">{hsnQtyTotal}</TD>
+                        <TD />
+                        <TD className="text-right font-mono text-[11px]">{formatINR(hsnSums.taxableValue)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(hsnSums.igst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(hsnSums.cgst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(hsnSums.sgst)}</TD>
+                        <TD className="text-right font-mono text-[11px]">{formatINR(hsnSums.cess)}</TD>
+                      </TR>
+                    </>
+                  )}
+                </TBody>
+              </Table>
+            </div>
+          </TableShell>
+
           <Well className="text-xs space-y-2">
             <div className="font-bold text-foreground">{t('reports.taxLiability', { amount: formatINR(totalTaxCollected) })}</div>
+            <div className="text-muted-foreground leading-relaxed">
+              {t('reports.gstCounts', { b2b: gstr1.b2b.length, b2c: gstr1.b2c.length, count: gstr1.totals.invoiceCount })}
+            </div>
+            {cashMemos.length > 0 && (
+              <div className="text-muted-foreground leading-relaxed">
+                {t('reports.gstCashNote', { count: cashMemos.length, total: formatINR(cashMemoTotal) })}
+              </div>
+            )}
             <div className="text-muted-foreground leading-relaxed">
               {t('reports.taxNote', { rate: businessSettings.default_gst_rate, half: businessSettings.default_gst_rate / 2 })}
             </div>
           </Well>
-        </div>
-      )}
-
-      {/* Report 4: Inventory Valuation */}
-      {activeReport === 'inventory' && (
-        <TableShell>
-          <Table className="text-left border-collapse">
-            <caption className="sr-only">{t('reports.inventoryCaption')}</caption>
-            <THead>
-              <TR className="hover:bg-transparent">
-                <TH scope="col">{t('reports.thProduct')}</TH>
-                <TH scope="col">{t('reports.thSku')}</TH>
-                <TH scope="col" className="text-right">{t('reports.thPhysical')}</TH>
-                <TH scope="col" className="text-right">{t('reports.thUom')}</TH>
-              </TR>
-            </THead>
-            <TBody>
-              {Object.values(products).map((p) => {
-                const stock = getCurrentCompanyStock(p.id);
-                const uom = uoms[p.primary_unit_id];
-                // Piece-mapped products lead with PCS (weight as reference).
-                const mapping = getPieceWeightMapping(p.id);
-                const pus = mapping
-                  ? Object.values(productUnits).filter((pu) => pu.product_id === p.id)
-                  : [];
-                const pcs = mapping ? toPcsDisplayQty(mapping, stock, p.primary_unit_id, pus) : null;
-                return (
-                  <TR key={p.id}>
-                    <TD className="font-semibold">{p.product_name}</TD>
-                    <TD className="font-mono text-muted-foreground text-[11px]">{p.sku}</TD>
-                    <TD className="text-right font-mono font-bold">
-                      {pcs !== null ? (
-                        <>{pcs.toLocaleString()} PCS<span className="block text-[10px] font-normal text-muted-foreground">(≈ {stock.toLocaleString()} {uom?.code})</span></>
-                      ) : (
-                        stock.toLocaleString()
-                      )}
-                    </TD>
-                    <TD className="text-right font-mono text-muted-foreground">{uom?.code}</TD>
-                  </TR>
-                );
-              })}
-            </TBody>
-          </Table>
-        </TableShell>
-      )}
-
-      {/* Report 5: Consignments */}
-      {activeReport === 'consignments' && (
-        <TableShell>
-          <CardHeader>
-            <span className="text-xs text-muted-foreground">
-              {t('reports.consignNote')}
-            </span>
-          </CardHeader>
-          <Table className="text-left border-collapse">
-            <caption className="sr-only">{t('reports.consignCaption')}</caption>
-            <THead>
-              <TR className="hover:bg-transparent">
-                <TH scope="col">{t('reports.thConsignee')}</TH>
-                <TH scope="col">{t('reports.thState')}</TH>
-                <TH scope="col">{t('reports.thLocation2')}</TH>
-              </TR>
-            </THead>
-            <TBody>
-              {Object.values(customers).map((c) => (
-                <TR key={c.id}>
-                  <TD className="font-semibold">{c.customer_name}</TD>
-                  <TD className="font-mono text-[11px]">{c.state} ({getCustomerStateCode(c)})</TD>
-                  <TD className="text-muted-foreground">{c.city}</TD>
-                </TR>
-              ))}
-            </TBody>
-          </Table>
-        </TableShell>
-      )}
-
-      {/* Report 6: Customer Movement Ledger (deliveries + returns, signed) */}
-      {activeReport === 'movements' && (
-        <div className="space-y-4">
-          <div className="no-print flex flex-col lg:flex-row lg:items-end gap-3 p-4 bg-muted border border-input rounded-lg">
-            <div className="flex-1 min-w-[220px]">
-              <Label className="mb-1">{t('reports.movCustomer')}</Label>
-              <CustomerPicker
-                value={effectiveMovCustomerId}
-                onChange={(id) => setMovCustomerId(id)}
-                customers={customers}
-              />
-            </div>
-            <div>
-              <Label className="mb-1">{t('reports.movFrom')}</Label>
-              <Input
-                type="date"
-                value={movFrom}
-                onChange={(e) => setMovFrom(e.target.value)}
-                className="w-full font-mono"
-              />
-            </div>
-            <div>
-              <Label className="mb-1">{t('reports.movTo')}</Label>
-              <Input
-                type="date"
-                value={movTo}
-                onChange={(e) => setMovTo(e.target.value)}
-                className="w-full font-mono"
-              />
-            </div>
-            <div className="text-[11px] font-mono text-muted-foreground whitespace-nowrap pb-2">
-              {movCustomer?.customer_name || ''} • {movPeriodLabel}
-            </div>
-          </div>
-
-          {movTotals.length > 0 && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {movTotals.map((x) => {
-                const w = x.netGrams !== null ? toDisplayWeight(Math.abs(x.netGrams)) : null;
-                return (
-                  <div key={`${x.productId}::${x.unitCode}`} className="p-3.5 bg-card border border-border rounded-lg shadow-2xs text-xs">
-                    <div className="font-semibold text-foreground">{x.productName}</div>
-                    <div className="mt-1.5 space-y-0.5 font-mono text-[11px]">
-                      <div className="flex justify-between">
-                        <span className="text-muted-foreground">{t('reports.movDispatched')}</span>
-                        <span className="text-emerald-800 dark:text-emerald-300 font-bold">+{x.dispatched} {x.unitCode}</span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-muted-foreground">{t('reports.movReturned')}</span>
-                        <span className="text-destructive font-bold">-{x.returned} {x.unitCode}</span>
-                      </div>
-                      <div className="flex justify-between border-t border-border pt-1">
-                        <span className="text-muted-foreground">{t('reports.movNet')}</span>
-                        <span className="font-bold text-foreground">
-                          {x.net} {x.unitCode}
-                          {w && <span className="text-muted-foreground font-normal"> (= {w.qty} {w.unit})</span>}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          <TableShell>
-            <Table className="text-left border-collapse">
-              <caption className="sr-only">{t('reports.movCaption')}</caption>
-              <THead>
-                <TR className="hover:bg-transparent">
-                  <TH scope="col">{t('reports.thDate')}</TH>
-                  <TH scope="col">{t('reports.movDocNo')}</TH>
-                  <TH scope="col">{t('reports.movType')}</TH>
-                  <TH scope="col">{t('reports.thProduct')}</TH>
-                  <TH scope="col" className="text-right">{t('reports.movQty')}</TH>
-                  <TH scope="col" className="text-right">{t('reports.movWeight')}</TH>
-                </TR>
-              </THead>
-              <TBody>
-                {movRows.length === 0 ? (
-                  <tr>
-                    <TD colSpan={6} className="py-8 text-center text-muted-foreground">
-                      {t('reports.movEmpty')}
-                    </TD>
-                  </tr>
-                ) : (
-                  movRows.map((r) => {
-                    const w = r.signedGrams !== null ? toDisplayWeight(Math.abs(r.signedGrams)) : null;
-                    const neg = r.signedQty < 0;
-                    return (
-                      <TR key={r.id} className="font-mono text-[11px]">
-                        <TD className="text-muted-foreground whitespace-nowrap">
-                          {new Date(r.date).toLocaleDateString()}
-                        </TD>
-                        <TD className="font-bold text-foreground">{r.docNo}</TD>
-                        <TD>
-                          <span
-                            className={`text-[10px] font-mono font-semibold px-2 py-0.5 rounded-md border ${
-                              r.isReturn
-                                ? 'bg-destructive/10 text-destructive border-destructive/25'
-                                : 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 border-emerald-500/25'
-                            }`}
-                          >
-                            {r.isReturn ? t('reports.movReturn') : t('reports.movDelivery')}
-                          </span>
-                        </TD>
-                        <TD className="font-sans font-semibold text-xs">{r.productName}</TD>
-                        <TD className={`text-right font-bold ${neg ? 'text-destructive' : 'text-emerald-800 dark:text-emerald-300'}`}>
-                          {neg ? '-' : '+'}{Math.abs(r.signedQty)} {r.unitCode}
-                        </TD>
-                        <TD className="text-right text-muted-foreground">
-                          {w ? `${neg ? '-' : ''}${w.qty} ${w.unit}` : '—'}
-                        </TD>
-                      </TR>
-                    );
-                  })
-                )}
-              </TBody>
-            </Table>
-          </TableShell>
         </div>
       )}
     </div>

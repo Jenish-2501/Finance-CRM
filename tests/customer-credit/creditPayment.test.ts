@@ -24,7 +24,7 @@ beforeAll(async () => {
   api = await loadStore();
   const st = state();
   const prod = st.createProduct(
-    { product_name: 'Pay-Credit Widget', sku: 'PCW-1', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+    { product_name: 'Pay-Credit Widget', hsn_code: 'PCW-1', description: '', primary_unit_id: 'uom-pcs', is_active: true },
     100
   );
   prodId = prod.id;

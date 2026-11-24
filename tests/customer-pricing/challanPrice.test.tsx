@@ -84,9 +84,15 @@ describe('challan quantities-only display', () => {
     // English fallback while no Gujarati business name is set (jsdom has no
     // canvas, so a set Gujarati name would not render here either).
     expect(text).toContain('ABC INDUSTRIES PVT LTD');
-    // Info box carries the customer's street address…
+    // Info box carries the customer's mobile BETWEEN name and address…
+    expect(text).toContain('+91 98980 11223');
+    // …their street address…
     expect(text).toContain('GIDC Electronic');
-    // …while the business address and contact labels stay off the booklet.
+    // …and the movement stamped dd-mm-yyyy with the clock time alongside
+    // (cim-1 = 2026-01-15T14:00Z → 15-01-2026, 07:30 PM on the Kolkata clock).
+    expect(text).toContain('15-01-2026');
+    expect(text).toContain('07:30 PM');
+    // while the business address and contact labels stay off the booklet.
     expect(text).not.toContain('Ring Road');
     expect(text).not.toContain('Contact:');
   });
@@ -117,9 +123,12 @@ describe('challan quantities-only display', () => {
     const text = pdfText();
     expect(text).toContain('RETURN CHALLAN');
     expect(text).not.toContain('DELIVERY CHALLAN');
-    // 1 PCS = 1050 g → 1.05 KG in the weight column; no rate UI anywhere.
+    // 1 PCS = 1050 g → 1.05 KG in the weight column; the per-piece weight
+    // prints under the product name ("1 Pcs = 1050 g") — the ONLY "1050" on
+    // the slip, once per booklet copy (customer + office). No rate UI anywhere.
     expect(text).toContain('1.05');
-    expect(text).not.toContain('1050');
+    expect(text).toContain('1 Pcs = 1050 g');
+    expect(text.split('1050').length - 1).toBe(2);
     expect(text).not.toContain('Agreed Rate');
   });
 });

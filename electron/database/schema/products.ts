@@ -4,7 +4,7 @@ export const products = sqliteTable('products', {
   id: text('id').primaryKey(),
   productName: text('product_name').notNull(),
   gujaratiName: text('gujarati_name'), // optional Gujarati display name (v18), null = none
-  sku: text('sku').notNull(),
+  hsnCode: text('hsn_code'), // HSN tariff code (v24), prefilled from the business default — null = none
   description: text('description').notNull(),
   image: text('image'),
   primaryUnitId: text('primary_unit_id').notNull(),

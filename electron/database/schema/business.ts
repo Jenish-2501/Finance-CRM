@@ -28,6 +28,9 @@ export const businessSettings = sqliteTable('business_settings', {
   stateCode: text('state_code').notNull(),
   logoData: text('logo_data'), // optional PNG/JPEG data URL for PDF watermark (v17), null = none
   gujaratiName: text('gujarati_name'), // optional Gujarati business name — challan PDF header title (v19), null = use English name
+  orderNumber: text('order_number'), // second phone ("order no.") printed beside Ph.No on challans/invoices/ledgers (v22), null = none
+  gstPriceMode: text('gst_price_mode').notNull().default('inclusive'), // v22: 'inclusive' = GST inside the entered price, 'exclusive' = GST added on top
+  defaultHsnCode: text('default_hsn_code'), // v24: business-level HSN prefilled into the product form, null = none
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });

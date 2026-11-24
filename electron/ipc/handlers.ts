@@ -7,7 +7,7 @@ import { saveDiffTransaction, loadFullState } from '../services/transactionServi
 import { migrateLocalStorageToSqlite } from '../services/migrationService.js';
 import { checkDatabaseHealth, checkDatabaseIntegrity } from '../database/index.js';
 import { getDatabaseStructure } from '../services/schemaService.js';
-import { createBackup, restoreDatabaseFromFile } from '../services/backupService.js';
+import { createBackup, restoreDatabaseFromFile, wipeAllData } from '../services/backupService.js';
 import { getUserDataDir } from '../utils/appPaths.js';
 import { verifyPasscode, changePasscode, isValidPasscodeFormat } from '../services/authService.js';
 import {
@@ -229,6 +229,27 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
     });
     if (canceled || filePaths.length === 0) return { ok: false, error: 'CANCELLED' };
     return restoreDatabaseFromFile(filePaths[0], getUserDataDir());
+  });
+
+  // Reset to blank. Double-gated: the OWNER passcode (role 'super'; the
+  // counter credential is refused) is verified here in the main process, then
+  // wipeAllData takes an automatic backup, hands a copy to Downloads and only
+  // then deletes every business row. auth_settings survives, so the passcode
+  // the owner just used still works on the blank app.
+  safeHandler('maintenance:wipeAllData', (passcode: unknown) => {
+    if (typeof passcode !== 'string') throw new Error('VALIDATION_FAILED:passcode must be a string');
+    const auth = verifyPasscode(passcode);
+    if (!auth.ok) return { ok: false, error: auth.error || 'INCORRECT' };
+    if (auth.role !== 'super') return { ok: false, error: 'OWNER_ONLY' };
+    // Downloads is best-effort: if the OS cannot resolve it, the retained
+    // snapshot under userData/backups still gates the wipe.
+    let downloadsDir: string | undefined;
+    try {
+      downloadsDir = app.getPath('downloads');
+    } catch {
+      downloadsDir = undefined;
+    }
+    return wipeAllData(getUserDataDir(), downloadsDir);
   });
 
   // ---- Printing (renderer never touches webContents directly) ----

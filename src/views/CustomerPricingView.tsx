@@ -40,7 +40,7 @@ export const CustomerPricingView: React.FC = () => {
       key: string;
       productId: string;
       productName: string;
-      sku: string;
+      hsn: string;
       unitId: string;
       unitCode: string;
       basePrice: number;
@@ -65,7 +65,7 @@ export const CustomerPricingView: React.FC = () => {
           key: `${prod.id}__${pu.unit_id}`,
           productId: prod.id,
           productName: prod.product_name,
-          sku: prod.sku,
+          hsn: prod.hsn_code || '',
           unitId: pu.unit_id,
           unitCode: uoms[pu.unit_id]?.code || 'PCS',
           basePrice: getProductEffectivePrice(prod.id, pu.unit_id),
@@ -188,7 +188,7 @@ export const CustomerPricingView: React.FC = () => {
                     <TR key={row.key}>
                       <TD>
                         <div className="font-semibold">{row.productName}</div>
-                        <div className="text-[11px] font-mono text-muted-foreground">{row.sku}</div>
+                        <div className="text-[11px] font-mono text-muted-foreground">{row.hsn}</div>
                       </TD>
                       <TD className="font-mono">{row.unitCode}</TD>
                       <TD className="text-right font-mono">{formatINR(row.basePrice)}</TD>

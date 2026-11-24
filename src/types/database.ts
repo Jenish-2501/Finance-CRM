@@ -7,6 +7,14 @@
 export const OWNER_ID = 'owner';
 export const OWNER_NAME = 'Owner';
 
+/**
+ * How the prices entered for products/customers relate to the GST rate (v22).
+ * 'inclusive' (default): the entered price IS the final customer-facing amount
+ * and the taxable value is extracted out of it (price ÷ (1 + rate/100)).
+ * 'exclusive': GST is added on top of the entered price.
+ */
+export type GstPriceMode = 'inclusive' | 'exclusive';
+
 export interface BusinessSettings {
   id: string;
   business_name: string;
@@ -35,6 +43,9 @@ export interface BusinessSettings {
   state_code: string; // e.g. "24" for Gujarat to distinguish intra-state (CGST+SGST) vs inter-state (IGST)
   logo_data?: string | null; // optional PNG/JPEG data URL printed as PDF watermark
   gujarati_name?: string | null; // optional Gujarati business name — challan PDF header title (v19)
+  order_number?: string | null; // second phone ("order no.") printed beside Ph.No on challans, invoices and ledgers (v22)
+  gst_price_mode: GstPriceMode; // v22: 'inclusive' = GST inside the entered price (default), 'exclusive' = GST added on top
+  default_hsn_code?: string | null; // v24: business-level HSN prefilled into the product form, null = none
   created_at: string;
   updated_at: string;
 }
@@ -77,7 +88,7 @@ export interface Product {
   id: string;
   product_name: string;
   gujarati_name?: string | null; // optional Gujarati display name, shown alongside the English name in the catalog
-  sku: string;
+  hsn_code?: string | null; // HSN tariff code (v24), prefilled from the business default — null = none
   description: string;
   image?: string;
   primary_unit_id: string;
@@ -247,6 +258,8 @@ export interface InvoiceBusinessSnapshot {
   email: string;
   website: string;
   state_code: string;
+  order_number?: string; // second phone ("order no."); absent on invoices billed before v22
+  gst_price_mode?: GstPriceMode; // how the billed prices relate to GST; absent on invoices billed before v22
 }
 
 export interface InvoiceBankSnapshot {
@@ -255,6 +268,16 @@ export interface InvoiceBankSnapshot {
   ifsc: string;
   branch: string;
 }
+
+/**
+ * Invoice document type. 'GST_INVOICE' is the tax invoice on the per-FY GST
+ * series (GSTR-1 B2B/B2C). 'CASH_MEMO' is a cash sale: zero GST, its own
+ * per-FY "CM-<fy>" number series (invoice_number 'CM-<n>') — it never
+ * consumes a tax invoice number and never enters GSTR-1. Lifecycle matches
+ * a GST invoice exactly: status per creation, payment collected afterwards
+ * from the Payments tab (in cash).
+ */
+export type InvoiceDocType = 'GST_INVOICE' | 'CASH_MEMO';
 
 export interface Invoice {
   id: string;
@@ -265,6 +288,8 @@ export interface Invoice {
   billing_period_start: string;
   billing_period_end: string;
   status: InvoiceStatus;
+  /** Absent on rows persisted before migration 0023 — treat as 'GST_INVOICE'. */
+  document_type?: InvoiceDocType;
   subtotal: number;
   discount: number;
   taxable_amount: number;
@@ -286,7 +311,7 @@ export interface InvoiceItem {
   invoice_id: string;
   product_id: string;
   product_name_snapshot: string;
-  sku_snapshot: string;
+  hsn_snapshot?: string | null; // HSN at billing time (v24), null = bill created before v24
   unit_id: string;
   uom_snapshot: string;
   quantity: number;

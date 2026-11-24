@@ -483,7 +483,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                           <tr key={item.productId} className="hover:bg-muted">
                             <td className="py-2 px-3 font-sans font-semibold text-foreground">
                               {item.productName}
-                              <div className="text-[10px] font-mono text-muted-foreground">{item.sku}</div>
+                              <div className="text-[10px] font-mono text-muted-foreground">{item.hsn}</div>
                             </td>
                             <td className="py-2 px-2 text-right text-foreground">{item.totalReceived} {item.unitCode}</td>
                             <td className="py-2 px-2 text-right text-foreground">{item.totalReturned} {item.unitCode}</td>

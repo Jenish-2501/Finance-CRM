@@ -208,7 +208,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
     productId: string;
     unitId: string;
     productName: string;
-    sku: string;
+    hsn: string;
     quantity: number;
     unitCode: string;
     grams: number | null;
@@ -252,7 +252,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
         productId: m.product_id,
         unitId: m.unit_id,
         productName: prod?.product_name || t('dashboard.itemFallback'),
-        sku: prod?.sku || '',
+        hsn: prod?.hsn_code || '',
         quantity: m.quantity,
         unitCode: uoms[m.unit_id]?.code || 'PCS',
         grams,
@@ -318,7 +318,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
     movementId: string;
     referenceId: string;
     productName: string;
-    sku: string;
+    hsn: string;
     quantity: number;
     unitCode: string;
     grams: number | null;
@@ -349,7 +349,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
         movementId: m.id,
         referenceId: m.reference_id,
         productName: prod?.product_name || t('dashboard.itemFallback'),
-        sku: prod?.sku || '',
+        hsn: prod?.hsn_code || '',
         quantity: m.quantity,
         unitCode: uoms[m.unit_id]?.code || 'PCS',
         grams

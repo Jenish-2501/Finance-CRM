@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAccountingStore } from '../../store/accountingStore';
-import { roundCurrency } from '../../utils/calculations';
-import { buildChallanPdf, docToBase64 } from '../../utils/pdfDocuments';
+import { roundCurrency, formatChallanDateDMY, formatChallanTimeHM } from '../../utils/calculations';
+import { buildChallanBookletPdf, docToBase64 } from '../../utils/pdfDocuments';
 import type jsPDF from 'jspdf';
 import { Printer, X, Download, RefreshCw } from 'lucide-react';
 import { Badge } from '../common/Badge';
@@ -94,29 +94,30 @@ export const DeliveryChallanPrintView: React.FC<DeliveryChallanPrintViewProps> =
         quantity: mov.quantity,
         unitCode: uom?.code || 'PCS',
         grams,
+        gramsPerPc: grams !== null ? pieceMapping!.gramsPerPiece : null,
       };
     });
     return {
       customer,
       primaryMovement,
       itemRows,
-      challanDate: new Date(primaryMovement.movement_date || primaryMovement.created_at).toLocaleDateString('en-IN', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric'
-      }),
+      challanDate: formatChallanDateDMY(primaryMovement.movement_date || primaryMovement.created_at),
+      challanTime: formatChallanTimeHM(primaryMovement.movement_date || primaryMovement.created_at),
     };
   }, [movements, products, uoms, getPieceWeightMapping, primaryMovement, customer]);
 
   // The ONE document object behind preview, download and print — they cannot
-  // drift apart because they are literally the same bytes.
+  // drift apart because they are literally the same bytes. A5 landscape sheet
+  // with TWO challan copies side by side: the customer keeps the left half,
+  // the shop pins the right half to its own records.
   const doc: jsPDF | null = useMemo(() => {
     if (!docInput) return null;
-    return buildChallanPdf({
+    return buildChallanBookletPdf({
       business: businessSettings,
       customer: docInput.customer,
       primaryMovement: docInput.primaryMovement,
       challanDate: docInput.challanDate,
+      challanTime: docInput.challanTime,
       direction,
       itemRows: docInput.itemRows,
       logoDataUrl: businessSettings.logo_data ?? undefined

@@ -67,6 +67,7 @@ import {
   InvoiceCustomerInventoryAllocation,
   InvoiceSeries,
   InvoicePayment,
+  InvoiceDocType,
   AuditLog,
   InvoiceStatus,
   PaymentMethod,
@@ -102,7 +103,8 @@ import {
   kolkataCalendarDay,
   getCustomerStateCode,
   suggestCustomerNumber,
-  suggestNextPlainNumber
+  suggestNextPlainNumber,
+  allocateBulkAmount
 } from '../utils/calculations';
 import { previewPeriodNetting as computePeriodNetting } from '../utils/periodNetting';
 import type { PeriodNetting } from '../utils/periodNetting';
@@ -124,7 +126,7 @@ export interface BillableMovementItem {
   referenceId: string;
   productId: string;
   productName: string;
-  sku: string;
+  hsn: string;
   unitId: string;
   unitCode: string;
   dispatchedQuantity: number;
@@ -138,7 +140,7 @@ export interface BillableMovementItem {
 export interface CustomerProductSummary {
   productId: string;
   productName: string;
-  sku: string;
+  hsn: string;
   unitCode: string;
   totalReceived: number;
   totalReturned: number;
@@ -327,7 +329,10 @@ interface AccountingState {
   // Billing & Invoices Actions
   // FY series: ensureSeries (get-or-create, automatic rollover), startNewFySeries
   // (explicit rollover for the current FY), setSeriesNextNumber (owner control).
+  // Cash memos share the invoice_series table with their own 'CM-<fy>' counter
+  // rows (ensureCashMemoSeries) so a cash sale never burns a GST number.
   ensureSeries: (fy: string) => InvoiceSeries;
+  ensureCashMemoSeries: (fy: string) => InvoiceSeries;
   startNewFySeries: () => { success: boolean; fy: string; existed: boolean };
   setSeriesNextNumber: (fy: string, nextNumber: number) => { success: boolean; error?: string };
   createInvoice: (params: {
@@ -346,6 +351,10 @@ interface AccountingState {
     notes?: string;
     status?: InvoiceStatus;
     invoiceDate?: string; // backdated billing date (ISO); defaults to now; never the future
+    /** 'CASH_MEMO': zero-GST cash sale on its own CM series — lifecycle like
+        any invoice (status per the caller, payment collected from the
+        Payments tab in cash). Default 'GST_INVOICE'. */
+    documentType?: InvoiceDocType;
   }) => { success: boolean; invoiceId?: string; error?: string };
 
   finalizeInvoice: (invoiceId: string) => { success: boolean; error?: string };
@@ -366,6 +375,7 @@ interface AccountingState {
     notes?: string;
     status?: InvoiceStatus;
     invoiceDate?: string;
+    documentType?: InvoiceDocType;
   }) => { success: boolean; invoiceId?: string; error?: string };
 
   // Payments Actions
@@ -380,6 +390,26 @@ interface AccountingState {
         credit â‰¤ the customer's unspent balance; 0/omitted = cash only). */
     returnCredit?: number;
   }) => { success: boolean; paymentId?: string; error?: string };
+
+  // Bulk collection: ONE receipt amount spread across SEVERAL of the same
+  // customer's unsettled bills, settled oldest-first (FIFO). Each touched
+  // invoice gets its own InvoicePayment row sharing one reference, so every
+  // per-invoice book (outstanding, challan-ledger summary, reports) keeps
+  // working untouched while the money arrived as a single milestone.
+  createBulkInvoicePayment: (params: {
+    customerId: string;
+    invoiceIds: string[];
+    amount: number;
+    paymentMethod: PaymentMethod;
+    referenceNumber: string;
+    notes: string;
+    paymentDate?: string;
+  }) => {
+    success: boolean;
+    paymentIds?: string[];
+    allocations?: Array<{ invoiceId: string; amount: number; fullySettled: boolean }>;
+    error?: string;
+  };
 
   cancelInvoicePayment: (paymentId: string, reason: string) => { success: boolean; error?: string };
 
@@ -524,7 +554,7 @@ export const useAccountingStore = create<AccountingState>()(
               summaryMap[mov.product_id] = {
                 productId: prod.id,
                 productName: prod.product_name,
-                sku: prod.sku,
+                hsn: prod.hsn_code || '',
                 unitCode: primaryUom ? primaryUom.code : 'PCS',
                 totalReceived: 0,
                 totalReturned: 0,
@@ -611,7 +641,7 @@ export const useAccountingStore = create<AccountingState>()(
               referenceId: mov.reference_id,
               productId: prod.id,
               productName: prod.product_name,
-              sku: prod.sku,
+              hsn: prod.hsn_code || '',
               unitId: mov.unit_id,
               unitCode: uom ? uom.code : 'PCS',
               dispatchedQuantity: mov.quantity,
@@ -1053,6 +1083,13 @@ export const useAccountingStore = create<AccountingState>()(
         const id = `prod-${Date.now()}`;
         const newProd: Product = {
           ...productData,
+          // HSN: the caller's explicit code wins (blank = none); omitted → the
+          // business-level default fills in (the product form prefills the
+          // same value — still editable per product from the detail panel).
+          hsn_code:
+            productData.hsn_code === undefined
+              ? (get().businessSettings.default_hsn_code || null)
+              : (productData.hsn_code?.trim() || null),
           id,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
@@ -2125,7 +2162,29 @@ export const useAccountingStore = create<AccountingState>()(
         const fy = getFyForDate(new Date().toISOString());
         const existed = Object.values(get().invoiceSeries).some((s) => s.fy === fy);
         get().ensureSeries(fy);
+        get().ensureCashMemoSeries(fy);
         return { success: true, fy, existed };
+      },
+
+      // Cash-memo counter for a FY: its own invoice_series row keyed 'CM-<fy>'
+      // (the fy column is UNIQUE, so the GST series row is never touched) —
+      // always starting at 1, unlike the settings-driven GST start number.
+      ensureCashMemoSeries: (fy: string) => {
+        const key = `CM-${fy}`;
+        const existing = Object.values(get().invoiceSeries).find((s) => s.fy === key);
+        if (existing) return existing;
+        const now = new Date().toISOString();
+        const row: InvoiceSeries = {
+          id: `series-${key}`,
+          fy: key,
+          next_number: 1,
+          start_number: 1,
+          created_at: now
+        };
+        set((state) => ({ invoiceSeries: { ...state.invoiceSeries, [row.id]: row } }));
+        persistDiff({ invoiceSeries: [row as unknown as Record<string, unknown>] });
+        get().logAudit('CASH_MEMO_SERIES_STARTED', 'INVOICE_SERIES', row.id, { fy: key });
+        return row;
       },
 
       setSeriesNextNumber: (fy: string, nextNumber: number) => {
@@ -2159,7 +2218,7 @@ export const useAccountingStore = create<AccountingState>()(
         return { success: true };
       },
 
-      createInvoice: ({ customerId, billingPeriodStart, billingPeriodEnd, items, otherCharges = 0, notes = '', status = 'DRAFT', invoiceDate }) => {
+      createInvoice: ({ customerId, billingPeriodStart, billingPeriodEnd, items, otherCharges = 0, notes = '', status = 'DRAFT', invoiceDate, documentType = 'GST_INVOICE' }) => {
         const { customers, products, uoms, businessSettings } = get();
         const customer = customers[customerId];
         if (!customer) return { success: false, error: 'Customer not found.' };
@@ -2190,21 +2249,30 @@ export const useAccountingStore = create<AccountingState>()(
           return { success: false, error: 'Invoice date cannot be in the future.' };
         }
         const fy = getFyForDate(invDate);
-        const series = get().ensureSeries(fy);
-        // Consume the next free plain number in this FY (skip legacy/edited collisions).
+        // CASH_MEMO: a cash sale on its OWN number series — same lifecycle as
+        // a GST invoice (status per the caller, payment collected from the
+        // Payments tab), just zero GST and no tax invoice number burned.
+        const isCash = documentType === 'CASH_MEMO';
+        // Cash memos draw from their OWN per-FY counter ('CM-<fy>' row in
+        // invoice_series) and number 'CM-<n>' — a cash sale never burns a
+        // GST tax invoice number, so the GST series stays gapless.
+        const series = isCash ? get().ensureCashMemoSeries(fy) : get().ensureSeries(fy);
+        // Consume the next free number in this FY (skip legacy/edited collisions).
         let seq = series.next_number;
         let guard = 0;
+        let seqLabel = isCash ? `CM-${seq}` : String(seq);
         while (
-          Object.values(get().invoices).some((i) => i.fy === fy && i.invoice_number === String(seq)) &&
+          Object.values(get().invoices).some((i) => i.fy === fy && i.invoice_number === seqLabel) &&
           guard < 500
         ) {
           seq += 1;
+          seqLabel = isCash ? `CM-${seq}` : String(seq);
           guard += 1;
         }
         if (guard >= 500) {
-          return { success: false, error: `No free invoice number left near ${series.next_number} in FY ${fy}.` };
+          return { success: false, error: `No free number left near ${series.next_number} in FY ${fy}.` };
         }
-        const invoiceNumber = String(seq);
+        const invoiceNumber = seqLabel;
         const updatedSeries: InvoiceSeries = { ...series, next_number: seq + 1 };
 
         const invoiceId = `inv-${Date.now()}`;
@@ -2228,14 +2296,17 @@ export const useAccountingStore = create<AccountingState>()(
           const uom = uoms[item.unitId];
           const itemId = `ii-${invoiceId}-${index + 1}`;
 
+          // CASH_MEMO: rate 0 — the cash price is the full price, no GST is
+          // charged or reported (taxable = line amount, taxes all zero).
           const financials = calculateLineItemFinancials(
             item.quantity,
             item.unitPrice,
             item.discount || 0,
-            businessSettings.default_gst_rate,
+            isCash ? 0 : businessSettings.default_gst_rate,
             0,
             businessSettings.state_code,
-            getCustomerStateCode(customer)
+            getCustomerStateCode(customer),
+            businessSettings.gst_price_mode
           );
 
           newInvoiceItems[itemId] = {
@@ -2243,14 +2314,14 @@ export const useAccountingStore = create<AccountingState>()(
             invoice_id: invoiceId,
             product_id: item.productId,
             product_name_snapshot: prod?.product_name || 'Item',
-            sku_snapshot: prod?.sku || 'SKU',
+            hsn_snapshot: prod?.hsn_code || '',
             unit_id: item.unitId,
             uom_snapshot: uom?.code || 'PCS',
             quantity: item.quantity,
             unit_price: item.unitPrice,
             discount: item.discount || 0,
             taxable_amount: financials.taxableAmount,
-            gst_rate: businessSettings.default_gst_rate,
+            gst_rate: isCash ? 0 : businessSettings.default_gst_rate,
             cgst: financials.cgst,
             sgst: financials.sgst,
             igst: financials.igst,
@@ -2288,6 +2359,7 @@ export const useAccountingStore = create<AccountingState>()(
           billing_period_start: billingPeriodStart,
           billing_period_end: billingPeriodEnd,
           status,
+          document_type: documentType,
           subtotal: totals.subtotal,
           discount: totals.discount,
           taxable_amount: totals.taxableAmount,
@@ -2321,6 +2393,8 @@ export const useAccountingStore = create<AccountingState>()(
             country: businessSettings.country,
             postal_code: businessSettings.postal_code,
             phone: businessSettings.phone,
+            order_number: businessSettings.order_number || '',
+            gst_price_mode: businessSettings.gst_price_mode,
             email: businessSettings.email,
             website: businessSettings.website,
             state_code: businessSettings.state_code
@@ -2351,7 +2425,7 @@ export const useAccountingStore = create<AccountingState>()(
         });
 
         get().logAudit(
-          status === 'FINALIZED' ? 'INVOICE_FINALIZED' : 'INVOICE_CREATED',
+          isCash ? 'CASH_MEMO_CREATED' : status === 'FINALIZED' ? 'INVOICE_FINALIZED' : 'INVOICE_CREATED',
           'INVOICE',
           invoiceId,
           {
@@ -2369,7 +2443,7 @@ export const useAccountingStore = create<AccountingState>()(
       // Challan-based period billing: net the window's deliveries and returns
       // per product, then bill the net. Allocations attach BOTH kinds of
       // movement so the invoice's ledger document is reproducible forever.
-      createInvoiceFromPeriod: ({ customerId, periodStart, periodEnd, otherCharges = 0, notes = '', status = 'DRAFT', invoiceDate }) => {
+      createInvoiceFromPeriod: ({ customerId, periodStart, periodEnd, otherCharges = 0, notes = '', status = 'DRAFT', invoiceDate, documentType }) => {
         const { products } = get();
         const customer = get().customers[customerId];
         if (!customer) return { success: false, error: 'Customer not found.' };
@@ -2429,7 +2503,8 @@ export const useAccountingStore = create<AccountingState>()(
             otherCharges,
             notes,
             status,
-            invoiceDate
+            invoiceDate,
+            documentType
           });
         } catch (err) {
           return { success: false, error: err instanceof Error ? err.message : 'Invoice generation failed.' };
@@ -2625,6 +2700,93 @@ export const useAccountingStore = create<AccountingState>()(
         }
 
         return { success: true, paymentId: newPayments[newPayments.length - 1]?.id };
+      },
+
+      createBulkInvoicePayment: ({ customerId, invoiceIds, amount, paymentMethod, referenceNumber, notes, paymentDate }) => {
+        const cashAmount = roundCurrency(amount);
+        if (cashAmount <= 0) return { success: false, error: 'Payment amount must be greater than zero.' };
+        const ids = [...new Set(invoiceIds)];
+        if (ids.length === 0) return { success: false, error: 'Select at least one bill to settle.' };
+
+        // Every selected bill must belong to the customer, be FINALIZED and
+        // still carry a balance — the UI only offers such bills, so any
+        // mismatch means a stale selection and must fail loudly, not skip.
+        const selected: Array<{ invoice: Invoice; outstanding: number }> = [];
+        for (const id of ids) {
+          const invoice = get().invoices[id];
+          if (!invoice) return { success: false, error: `Invoice not found: ${id}.` };
+          if (invoice.customer_id !== customerId) {
+            return { success: false, error: `Invoice ${invoice.invoice_number} does not belong to this customer.` };
+          }
+          if (invoice.status !== 'FINALIZED') {
+            return { success: false, error: `Invoice ${invoice.invoice_number} is not finalized.` };
+          }
+          const { outstanding } = get().getInvoiceOutstanding(invoice.id);
+          if (outstanding <= 0) {
+            return { success: false, error: `Invoice ${invoice.invoice_number} has nothing left to settle.` };
+          }
+          selected.push({ invoice, outstanding: roundCurrency(outstanding) });
+        }
+
+        // Settlement order: oldest bill first (by date, then number) — the
+        // same order a collector would close them in.
+        selected.sort((a, b) =>
+          a.invoice.invoice_date.slice(0, 10).localeCompare(b.invoice.invoice_date.slice(0, 10)) ||
+          a.invoice.invoice_number.localeCompare(b.invoice.invoice_number, undefined, { numeric: true })
+        );
+        const totalSelected = roundCurrency(selected.reduce((s, x) => s + x.outstanding, 0));
+        if (cashAmount > totalSelected) {
+          return {
+            success: false,
+            error: `Bulk amount (${cashAmount}) exceeds the selected bills' total outstanding (${totalSelected}).`
+          };
+        }
+
+        // FIFO spread (same math the modal previews): earliest bills close
+        // fully; the newest touched bill takes the remainder (partial).
+        const now = new Date().toISOString();
+        const ref = referenceNumber || `REF-${Math.floor(100000 + Math.random() * 900000)}`;
+        const plan = allocateBulkAmount(
+          selected.map((x) => ({ id: x.invoice.id, outstanding: x.outstanding })),
+          cashAmount
+        );
+        const newPayments: InvoicePayment[] = plan.map((a, i) => ({
+          id: `pay-${Date.now()}-b${i}`,
+          invoice_id: a.id,
+          payment_date: paymentDate || now,
+          amount: a.amount,
+          payment_method: paymentMethod,
+          reference_number: ref,
+          notes: notes || '',
+          status: 'ACTIVE' as const,
+          created_at: now,
+          updated_at: now
+        }));
+        const allocations = plan.map((a) => ({
+          invoiceId: a.id,
+          amount: a.amount,
+          fullySettled: a.fullySettled
+        }));
+
+        set((state) => {
+          const payments = { ...state.invoicePayments };
+          for (const p of newPayments) payments[p.id] = p;
+          return { invoicePayments: payments };
+        });
+        persistDiff({ invoicePayments: newPayments as unknown as Record<string, unknown>[] });
+
+        for (const p of newPayments) {
+          get().logAudit('PAYMENT_CREATED', 'INVOICE_PAYMENT', p.id, {
+            invoiceId: p.invoice_id,
+            amount: p.amount,
+            paymentMethod: p.payment_method,
+            bulkReceipt: ref,
+            bulkCount: newPayments.length,
+            bulkTotal: cashAmount
+          });
+        }
+
+        return { success: true, paymentIds: newPayments.map((p) => p.id), allocations };
       },
 
       cancelInvoicePayment: (paymentId: string, reason: string) => {

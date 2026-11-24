@@ -59,7 +59,7 @@ export const CompanyInventoryView: React.FC = () => {
   const allProducts = Object.values(products);
   const filteredProducts = allProducts.filter((p) => {
     const q = searchQuery.toLowerCase();
-    return p.product_name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q);
+    return p.product_name.toLowerCase().includes(q) || (p.hsn_code || '').toLowerCase().includes(q);
   });
 
   // Piece-weight entry: mapped products (GRAM/KG primary + PCS mapping) are
@@ -242,7 +242,7 @@ export const CompanyInventoryView: React.FC = () => {
             <THead>
               <TR className="hover:bg-transparent">
                 <TH scope="col">{t('companyInventory.thProduct')}</TH>
-                  <TH scope="col">{t('companyInventory.thSku')}</TH>
+                  <TH scope="col">{t('companyInventory.thHsn')}</TH>
                   <TH scope="col">{t('companyInventory.thUom')}</TH>
                   <TH scope="col" className="text-right">{t('companyInventory.thStock')}</TH>
                   <TH scope="col" className="text-center">{t('companyInventory.thStatus')}</TH>
@@ -273,7 +273,7 @@ export const CompanyInventoryView: React.FC = () => {
                       <TD className="font-semibold">
                         {prod.product_name}
                       </TD>
-                      <TD className="font-mono text-muted-foreground text-[11px]">{prod.sku}</TD>
+                      <TD className="font-mono text-muted-foreground text-[11px]">{prod.hsn_code || '-'}</TD>
                       <TD className="font-mono">
                         <Badge variant="neutral">{uom?.code || 'PCS'}</Badge>
                       </TD>
@@ -352,7 +352,7 @@ export const CompanyInventoryView: React.FC = () => {
 
                       <TD className="font-sans font-semibold">
                         {prod?.product_name || t('dashboard.itemFallback')}
-                        <div className="text-[10px] font-mono text-muted-foreground">{prod?.sku}</div>
+                        <div className="text-[10px] font-mono text-muted-foreground">{prod?.hsn_code}</div>
                       </TD>
 
                       <TD>
@@ -512,7 +512,7 @@ export const CompanyInventoryView: React.FC = () => {
                     >
                       {allProducts.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.product_name} ({p.sku})
+                          {p.product_name} ({p.hsn_code || '-'})
                         </option>
                       ))}
                     </Select>

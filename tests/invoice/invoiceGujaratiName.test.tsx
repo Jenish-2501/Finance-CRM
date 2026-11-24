@@ -48,7 +48,7 @@ describe('Gujarati customer name on invoices', () => {
   it('freezes the nickname into the invoice snapshot at billing time', async () => {
     const store = (await loadStore()).getState();
     const prod = store.createProduct(
-      { product_name: 'Bolt M8', sku: 'B-M8', description: '', primary_unit_id: 'uom-pcs', is_active: true }, 50
+      { product_name: 'Bolt M8', hsn_code: 'B-M8', description: '', primary_unit_id: 'uom-pcs', is_active: true }, 50
     );
     store.createProductPrice({
       product_id: prod.id, unit_id: 'uom-pcs', price: 50,

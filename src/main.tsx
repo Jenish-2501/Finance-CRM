@@ -152,6 +152,7 @@ declare global {
         backup: () => Promise<{ ok: boolean; file?: string }>;
         exportBackup: () => Promise<{ ok: boolean; file?: string; error?: string }>;
         restoreBackup: () => Promise<{ ok: boolean; error?: string; safetyFile?: string }>;
+        wipeAllData: (passcode: string) => Promise<{ ok: boolean; file?: string; error?: string }>;
       };
       files: {
         saveCSV: (filename: string, content: string) => Promise<boolean>;

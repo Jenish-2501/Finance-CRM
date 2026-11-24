@@ -30,17 +30,24 @@ function copyIfPresent(src: string, dest: string): void {
 
 function adoptPreviousProductData(userDataPath: string, dbDir: string): void {
   const parent = path.dirname(userDataPath);
+  // Dev and production adopt their OWN file: a dev launch must never pull the
+  // production app.sqlite into the dev folder (and vice versa) — the dev/prod
+  // file split is what keeps development from touching real data. Before the
+  // mode split, adopting app.sqlite on any launch blocked dev.sqlite from
+  // ever being adopted (a fresh dev DB shipped seed data instead of the real
+  // one).
+  const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
+  const candidates = isDev ? ['dev.sqlite'] : ['app.sqlite', 'application.db'];
   for (const legacyName of LEGACY_USERDATA_NAMES) {
     if (path.basename(userDataPath) === legacyName) continue;
     const legacyDbDir = path.join(parent, legacyName, 'database');
     let adopted = false;
-    for (const f of ['app.sqlite', 'dev.sqlite', 'application.db']) {
+    for (const f of candidates) {
       const src = path.join(legacyDbDir, f);
       if (!fs.existsSync(src)) continue;
       const destName = f === 'application.db' ? 'app.sqlite' : f;
       const dest = path.join(dbDir, destName);
-      if (fs.existsSync(dest)) return; // our own DB already exists — never overwrite
-      copyIfPresent(src, dest);
+      copyIfPresent(src, dest); // never overwrites — the guard is inside
       copyIfPresent(`${src}-wal`, `${dest}-wal`);
       adopted = fs.existsSync(dest);
       if (adopted) break;

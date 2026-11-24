@@ -20,6 +20,10 @@ export const invoices = sqliteTable('invoices', {
   customerSnapshot: text('customer_snapshot').notNull(), // JSON
   businessSnapshot: text('business_snapshot').notNull(), // JSON
   bankSnapshot: text('bank_snapshot').notNull(), // JSON
+  /** 'GST_INVOICE' (tax invoice, per-FY GST series) | 'CASH_MEMO' (zero-GST
+      cash sale, own "CM-<fy>" counter — lifecycle like any invoice, payment
+      collected from the Payments tab). */
+  documentType: text('document_type').notNull().default('GST_INVOICE'),
   notes: text('notes').notNull(),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
@@ -30,7 +34,7 @@ export const invoiceItems = sqliteTable('invoice_items', {
   invoiceId: text('invoice_id').notNull(),
   productId: text('product_id').notNull(),
   productNameSnapshot: text('product_name_snapshot').notNull(),
-  skuSnapshot: text('sku_snapshot').notNull(),
+  hsnSnapshot: text('hsn_snapshot'), // HSN at billing time (v24), null = old bill before v24
   unitId: text('unit_id').notNull(),
   uomSnapshot: text('uom_snapshot').notNull(),
   quantity: real('quantity').notNull(),

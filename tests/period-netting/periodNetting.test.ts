@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { previewPeriodNetting } from '../../src/utils/periodNetting';
+import { boxPcsQuantityLines } from '../../src/utils/calculations';
 import type { CustomerInventoryMovement } from '../../src/types/database';
 import type { useAccountingStore as useAccountingStoreType } from '../../src/store/accountingStore';
 
@@ -43,14 +44,14 @@ beforeAll(async () => {
   const st = state();
 
   const a = st.createProduct(
-    { product_name: 'Net PCS Widget', gujarati_name: null, sku: 'NET-A', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+    { product_name: 'Net PCS Widget', gujarati_name: null, hsn_code: 'NET-A', description: '', primary_unit_id: 'uom-pcs', is_active: true },
     100
   );
   prodA = a.id;
   await tick();
 
   const b = st.createProduct(
-    { product_name: 'Net KG Widget', gujarati_name: null, sku: 'NET-B', description: '', primary_unit_id: 'uom-gram', is_active: true },
+    { product_name: 'Net KG Widget', gujarati_name: null, hsn_code: 'NET-B', description: '', primary_unit_id: 'uom-gram', is_active: true },
     0
   );
   prodB = b.id;
@@ -71,7 +72,7 @@ beforeAll(async () => {
   await tick();
 
   const c = st.createProduct(
-    { product_name: 'Net Box Widget', gujarati_name: null, sku: 'NET-C', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+    { product_name: 'Net Box Widget', gujarati_name: null, hsn_code: 'NET-C', description: '', primary_unit_id: 'uom-pcs', is_active: true },
     100,
     10
   );
@@ -79,7 +80,7 @@ beforeAll(async () => {
   await tick();
 
   const d = st.createProduct(
-    { product_name: 'Free Widget', gujarati_name: null, sku: 'NET-D', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+    { product_name: 'Free Widget', gujarati_name: null, hsn_code: 'NET-D', description: '', primary_unit_id: 'uom-pcs', is_active: true },
     0
   );
   prodFree = d.id;
@@ -166,7 +167,9 @@ describe('period netting — the client model', () => {
     expect(items).toHaveLength(1);
     expect(items[0].quantity).toBe(300);
     expect(items[0].unit_price).toBe(100);
-    expect(items[0].taxable_amount).toBe(30000);
+    // Inclusive mode is the business default: the entered price IS what the
+    // customer pays, so the taxable value is back-computed (30000 ÷ 1.05).
+    expect(items[0].taxable_amount).toBe(28571.43);
 
     // The allocations link BOTH challans (delivery and return) in movement
     // units — this is what makes the per-invoice ledger reproducible.
@@ -351,8 +354,56 @@ describe('period netting — unit resolution', () => {
     expect(net.lines[0].billingUnitCode).toBe('PCS');
     expect(net.lines[0].billQty).toBe(20);
   });
-});
 
+  it('splits a mixed 50 BOX + 3 PCS window for display without changing the money', async () => {
+    const st = state();
+    const box = st.getBoxMapping(prodBox)!; // 1 BOX = 10 PCS
+    const mixed = st.createCustomer({
+      customer_name: 'Net Co D3', customer_number: 'C-N7', pan: '', gst_number: '', mobile: '',
+      address: '', city: 'Surat', state: 'Gujarat', country: 'India', postal_code: '',
+      credit_limit: 0, is_active: true
+    }).customer!.id;
+    await tick();
+    expect(
+      st.dispatchBatchInventoryToCustomer({
+        customerId: mixed, referenceId: 'CH-N-D3', movementDate: at('2026-05-05'),
+        items: [{ productId: prodBox, unitId: box.boxUnitId, quantity: 50 }]
+      }).success
+    ).toBe(true);
+    await tick();
+    expect(
+      st.dispatchBatchInventoryToCustomer({
+        customerId: mixed, referenceId: 'CH-N-D4', movementDate: at('2026-05-06'),
+        items: [{ productId: prodBox, unitId: box.pcsUnitId, quantity: 3 }]
+      }).success
+    ).toBe(true);
+    await tick();
+
+    const net = st.previewPeriodNetting(mixed, '2026-05-01', '2026-05-31');
+    expect(net.lines).toHaveLength(1);
+    const line = net.lines[0];
+    // Storage and pricing stay in BOX: 50.3 × ₹100.
+    expect(line.billingUnitCode).toBe('BOX');
+    expect(line.billQty).toBe(50.3);
+    expect(line.lineSubtotal).toBe(5030);
+    // Display data for the wizard/invoice: "50 BOX" then "3 PCS".
+    expect(line.boxPcs).toEqual({ pcsPerBox: 10, boxUnitCode: 'BOX', pcsUnitCode: 'PCS' });
+    expect(boxPcsQuantityLines(line.billQty, line.boxPcs)).toEqual([
+      { qty: 50, unit: 'BOX' },
+      { qty: 3, unit: 'PCS' }
+    ]);
+
+    const res = st.createInvoiceFromPeriod({
+      customerId: mixed, periodStart: '2026-05-01', periodEnd: '2026-05-31', status: 'DRAFT'
+    });
+    expect(res.success).toBe(true);
+    const s2 = state();
+    const items = Object.values(s2.invoiceItems).filter((i) => i.invoice_id === res.invoiceId);
+    expect(items).toHaveLength(1);
+    // The stored line is untouched: 50.3 BOX at the BOX rate.
+    expect(items[0]).toMatchObject({ unit_id: box.boxUnitId, quantity: 50.3, unit_price: 100, uom_snapshot: 'BOX' });
+  });
+});
 describe('period netting — refusals', () => {
   it('refuses to bill an unpriced product and names it in the error', async () => {
     const st = state();

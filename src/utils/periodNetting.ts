@@ -17,7 +17,7 @@
 // bills; a later 400-PCS delivery nets against the leftover −200 → 200 bills.
 // ---------------------------------------------------------------------------
 import { CustomerInventoryMovement, Product, ProductUnit, UnitOfMeasure } from '../types/database';
-import { convertQuantity, kolkataCalendarDay, roundCurrency } from './calculations';
+import { BoxPcsDisplay, convertQuantity, kolkataCalendarDay, roundCurrency } from './calculations';
 
 export interface PieceWeightMappingLite {
   kgUnitId: string;
@@ -58,9 +58,14 @@ export interface ExcludedChallanRow extends PeriodChallanRow {
 export interface PeriodNetLine {
   productId: string;
   productName: string;
-  sku: string;
+  hsn: string;
   billingUnitId: string;
   billingUnitCode: string;
+  /**
+   * Present when the billing unit is the product's BOX unit: lets every screen
+   * split 50.15 BOX into "50 BOX" + "3 PCS" for display (money math unchanged).
+   */
+  boxPcs: BoxPcsDisplay | null;
   /** Deliveries in the period, converted to the billing unit. */
   deliveredQty: number;
   /** Returns in the period, converted to the billing unit (positive). */
@@ -274,9 +279,17 @@ export function previewPeriodNetting(input: PeriodNettingInput): PeriodNetting {
     lines.push({
       productId,
       productName: prod.product_name,
-      sku: prod.sku,
+      hsn: prod.hsn_code || '',
       billingUnitId,
       billingUnitCode: uoms[billingUnitId]?.code || 'PCS',
+      boxPcs:
+        box && billingUnitId === box.boxUnitId
+          ? {
+              pcsPerBox: box.pcsPerBox,
+              boxUnitCode: uoms[box.boxUnitId]?.code || 'BOX',
+              pcsUnitCode: uoms[box.pcsUnitId]?.code || 'PCS'
+            }
+          : null,
       deliveredQty,
       returnedQty,
       broughtForwardQty,

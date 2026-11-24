@@ -1,6 +1,6 @@
 import React, { Fragment, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { formatINR, calculateTax, roundCurrency, calculateInvoiceTotals, getFyForDate, getCustomerStateCode, kolkataCalendarDay } from '../utils/calculations';
+import { formatINR, calculateInvoiceTotals, calculateLineItemFinancials, getFyForDate, getCustomerStateCode, kolkataCalendarDay } from '../utils/calculations';
 import {
   CheckCircle,
   AlertCircle,
@@ -11,6 +11,7 @@ import {
 import { Badge } from '../components/common/Badge';
 import { PageHeader, Alert, Button, Card, Input, Label, TableShell, Table, THead, TBody, TR, TH, TD, Textarea } from '../components/ui';
 import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
+import { QuantityCell } from '../components/common/QuantityCell';
 import { useT } from '../i18n';
 
 interface BillingViewProps {
@@ -49,6 +50,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [invoiceDate, setInvoiceDate] = useState(() => kolkataCalendarDay(new Date()));
   const [isCreating, setIsCreating] = useState(false);
   const [isFinalizeImmediately, setIsFinalizeImmediately] = useState(true);
+  // Cash sale: cash memo on its own CM series — zero GST, no tax invoice
+  // number consumed. Lifecycle matches a GST invoice: the customer's payment
+  // is collected afterwards from the Payments tab (in cash).
+  const [cashSale, setCashSale] = useState(false);
   const [creationError, setCreationError] = useState('');
 
   const customer = customers[effectiveCustomerId];
@@ -60,26 +65,34 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const billableLines = netting.billableLines;
   const unpriced = billableLines.filter((l) => !(l.rate > 0));
 
-  // Live GST labels: total rate from settings, split equally into CGST/SGST
+  // Live GST labels: total rate from settings, split equally into CGST/SGST.
+  // A cash sale bills at rate 0 — estimates mirror that.
   const halfGstRate = businessSettings.default_gst_rate / 2;
+  const estGstRate = cashSale ? 0 : businessSettings.default_gst_rate;
 
-  // Pre-calculate invoice totals preview (mirrors the store's per-line math).
+  // Pre-calculate invoice totals preview (mirrors the store's per-line math —
+  // SAME calculateLineItemFinancials call, so the inclusive/exclusive price
+  // mode and every rounding match the created invoice exactly).
   const estimatedTotals = calculateInvoiceTotals(
     billableLines.map((line) => {
-      const tax = calculateTax(
-        line.lineSubtotal,
-        businessSettings.default_gst_rate,
+      const fin = calculateLineItemFinancials(
+        line.billQty,
+        line.rate,
+        0,
+        estGstRate,
+        0,
         businessSettings.state_code,
-        customer ? getCustomerStateCode(customer) : '24'
+        customer ? getCustomerStateCode(customer) : '24',
+        businessSettings.gst_price_mode
       );
       return {
         quantity: line.billQty,
         unit_price: line.rate,
         discount: 0,
-        taxable_amount: line.lineSubtotal,
-        cgst: tax.cgst,
-        sgst: tax.sgst,
-        igst: tax.igst
+        taxable_amount: fin.taxableAmount,
+        cgst: fin.cgst,
+        sgst: fin.sgst,
+        igst: fin.igst
       };
     }),
     otherCharges
@@ -106,7 +119,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
       otherCharges: Number(otherCharges) || 0,
       notes: billingNotes,
       status: isFinalizeImmediately ? 'FINALIZED' : 'DRAFT',
-      invoiceDate: new Date(`${invoiceDate}T12:00:00`).toISOString()
+      invoiceDate: new Date(`${invoiceDate}T12:00:00`).toISOString(),
+      documentType: cashSale ? 'CASH_MEMO' : 'GST_INVOICE'
     });
     setIsCreating(false);
 
@@ -117,10 +131,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
   };
 
-  // Next number follows the invoice date's FY (backdated bills draw from that FY).
+  // Next number follows the invoice date's FY (backdated bills draw from that
+  // FY). Cash sales show the next number of the FY's own CM series.
   const previewFy = getFyForDate(new Date(`${invoiceDate}T12:00:00`).toISOString());
   const previewSeries = Object.values(invoiceSeries).find((s) => s.fy === previewFy);
-  const previewNext = previewSeries ? previewSeries.next_number : businessSettings.invoice_start_number;
+  const previewCmSeries = Object.values(invoiceSeries).find((s) => s.fy === `CM-${previewFy}`);
+  const previewNext = cashSale
+    ? `CM-${previewCmSeries?.next_number ?? 1}`
+    : previewSeries
+      ? previewSeries.next_number
+      : businessSettings.invoice_start_number;
 
   // Challan breakdown rows (brought-forward group first, then period challans).
   const challanRows = netting.lines.flatMap((line) => [
@@ -218,6 +238,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
 
         <div>
           <Label className="mb-1">{t('billing.genStatus')}</Label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={cashSale}
+              onChange={(e) => setCashSale(e.target.checked)}
+            />
+            <span className="font-semibold text-foreground">{t('billing.cashSale')}</span>
+          </label>
+          {/* Cash memos share the GST invoice lifecycle: same status choice,
+              payment collected afterwards from the Payments tab (in cash). */}
           <div className="flex items-center gap-4 pt-1">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
@@ -239,7 +269,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
             </label>
           </div>
           <div className="text-[11px] text-muted-foreground mt-1">
-            {t('billing.finalizeHint')}
+            {cashSale ? t('billing.cashSaleHint') : t('billing.finalizeHint')}
           </div>
         </div>
       </Card>
@@ -363,27 +393,41 @@ export const BillingView: React.FC<BillingViewProps> = ({
                 </tr>
               ) : (
                 netting.lines.map((line) => {
-                  const tax = calculateTax(
+                  // Same financials as the invoice (quantity 1 at the line's
+                  // gross subtotal) so inclusive mode extracts the GST out of
+                  // the displayed total exactly as billing does.
+                  const fin = calculateLineItemFinancials(
+                    1,
                     line.lineSubtotal,
-                    businessSettings.default_gst_rate,
+                    0,
+                    estGstRate,
+                    0,
                     businessSettings.state_code,
-                    customer ? getCustomerStateCode(customer) : '24'
+                    customer ? getCustomerStateCode(customer) : '24',
+                    businessSettings.gst_price_mode
                   );
-                  const lineTotal = roundCurrency(line.lineSubtotal + tax.totalTax);
+                  const lineTotal = fin.lineTotal;
                   const billed = line.billQty > 0;
                   return (
                     <TR key={line.productId} className={billed ? '' : 'opacity-50'}>
                       <TD>
                         <div className="font-semibold">{line.productName}</div>
-                        <div className="text-[11px] font-mono text-muted-foreground">{line.sku}</div>
+                        <div className="text-[11px] font-mono text-muted-foreground">{line.hsn}</div>
                       </TD>
-                      <TD className="text-right font-mono">{line.deliveredQty} {line.billingUnitCode}</TD>
-                      <TD className="text-right font-mono text-amber-800 dark:text-amber-300">− {line.returnedQty} {line.billingUnitCode}</TD>
+                      <TD className="text-right font-mono"><QuantityCell qty={line.deliveredQty} unit={line.billingUnitCode} box={line.boxPcs} /></TD>
+                      <TD className="text-right font-mono text-amber-800 dark:text-amber-300"><QuantityCell qty={line.returnedQty} unit={line.billingUnitCode} box={line.boxPcs} prefix="− " /></TD>
                       <TD className={`text-right font-mono ${line.broughtForwardQty < 0 ? 'text-amber-800 dark:text-amber-300' : 'text-muted-foreground'}`}>
-                        {line.broughtForwardQty !== 0 ? `${line.broughtForwardQty < 0 ? '− ' : '+ '}${Math.abs(line.broughtForwardQty)} ${line.billingUnitCode}` : '—'}
+                        {line.broughtForwardQty !== 0 ? (
+                          <QuantityCell
+                            qty={Math.abs(line.broughtForwardQty)}
+                            unit={line.billingUnitCode}
+                            box={line.boxPcs}
+                            prefix={line.broughtForwardQty < 0 ? '− ' : '+ '}
+                          />
+                        ) : '—'}
                       </TD>
                       <TD className={`text-right font-mono font-bold ${billed ? 'text-foreground' : 'text-muted-foreground'}`}>
-                        {line.billQty} {line.billingUnitCode}
+                        <QuantityCell qty={line.billQty} unit={line.billingUnitCode} box={line.boxPcs} />
                         {!billed && (
                           <span className="block text-[10px] font-normal text-muted-foreground">
                             {t('billing.carriesForward')}
@@ -437,7 +481,9 @@ export const BillingView: React.FC<BillingViewProps> = ({
           <div className="p-3 bg-muted border border-border rounded-md text-xs space-y-1">
             <div className="font-semibold text-foreground">{t('billing.taxType')}</div>
             <div className="text-muted-foreground font-mono text-[11px]">
-              {(customer ? getCustomerStateCode(customer) : businessSettings.state_code) === businessSettings.state_code ? (
+              {cashSale ? (
+                <span>{t('billing.cashNoGst')}</span>
+              ) : (customer ? getCustomerStateCode(customer) : businessSettings.state_code) === businessSettings.state_code ? (
                 <span>{t('billing.intraState', { city: customer?.city ?? '', a: halfGstRate, b: halfGstRate })}</span>
               ) : (
                 <span>{t('billing.interState', { state: customer?.state ?? '', rate: businessSettings.default_gst_rate })}</span>
@@ -447,6 +493,13 @@ export const BillingView: React.FC<BillingViewProps> = ({
         </div>
 
         <div className="md:col-span-5 space-y-3 text-xs">
+          {!cashSale && (
+            <div className={`text-[11px] font-medium ${businessSettings.gst_price_mode === 'inclusive' ? 'text-emerald-700 dark:text-emerald-300' : 'text-muted-foreground'}`}>
+              {businessSettings.gst_price_mode === 'inclusive'
+                ? t('billing.gstInclusiveNote')
+                : t('billing.gstExclusiveNote')}
+            </div>
+          )}
           <div className="flex justify-between py-1 border-b border-border">
             <span className="text-muted-foreground">{t('billing.subtotal')}</span>
             <span className="font-mono font-medium">{formatINR(estimatedTotals.taxableAmount)}</span>
@@ -506,7 +559,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
               className="flex-1 py-2.5 shadow-2xs"
             >
               <CheckCircle className="w-4 h-4" />
-              <span>{isCreating ? t('billing.generating') : t('billing.generate')}</span>
+              <span>{isCreating ? t('billing.generating') : cashSale ? t('billing.generateCash') : t('billing.generate')}</span>
             </Button>
             <Button
               onClick={() => handleGenerateInvoice(true)}

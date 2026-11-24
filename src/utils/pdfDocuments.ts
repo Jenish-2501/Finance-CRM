@@ -8,7 +8,7 @@ import {
   InvoiceItem,
   InvoicePayment
 } from '../types/database';
-import { formatINR, numberToWordsINR, roundCurrency } from './calculations';
+import { formatINR, formatBoxPcsQty, numberToWordsINR, roundCurrency, BoxPcsDisplay, boxPcsQuantityLines } from './calculations';
 import { InvoiceLedgerModel, ledgerWeightCell } from './invoiceLedger';
 
 // ---------------------------------------------------------------------------
@@ -27,6 +27,12 @@ const MARGIN = 14;
 const PAGE_W = 210;
 
 const rs = (n: number) => formatINR(n).replace(/₹/g, 'Rs. ');
+// Piece-mapped rows carry their conversion on the paper itself: the product
+// name gets a second line "1 Pcs = 500 g", so the Qty and Weight columns read
+// as one statement — "100 pieces of 500 g = 50 KG" — without anyone needing
+// the product master. Shared by the tax invoice lines and the challan ledger.
+const withPcsNote = (name: string, gpp: number | null | undefined) =>
+  gpp !== null && gpp !== undefined ? `${name}\n1 Pcs = ${gpp} g` : name;
 const str = (v: unknown, fallback = 'N/A') => {
   const s = String(v ?? '').trim();
   return s ? s : fallback;
@@ -126,7 +132,10 @@ export function drawWatermark(
   doc: jsPDF,
   logoDataUrl: string | null | undefined,
   pageW: number,
-  pageH: number
+  pageH: number,
+  /** x-offset of the copy's column on a shared sheet (A5 two-up booklet
+      passes 105 for the right copy so each column centres its own mark). */
+  x0 = 0
 ): void {
   if (!logoDataUrl || typeof logoDataUrl !== 'string') return;
   const format = logoDataUrl.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
@@ -148,7 +157,7 @@ export function drawWatermark(
       doc.setPage(i);
       doc.saveGraphicsState();
       doc.setGState(new GState({ opacity: 0.05 }));
-      doc.addImage(logoDataUrl, format, (pageW - w) / 2, (pageH - h) / 2, w, h);
+      doc.addImage(logoDataUrl, format, x0 + (pageW - w) / 2, (pageH - h) / 2, w, h);
       doc.restoreGraphicsState();
     }
   } catch {
@@ -441,12 +450,17 @@ function totalsBlock(
 // ---------------------------------------------------------------------------
 export interface InvoicePdfInput {
   invoice: Invoice;
-  items: InvoiceItem[];
+  /** Invoice lines; `gramsPerPiece` (attached by buildInvoiceModeDoc when the
+      line is billed in a piece-mapped product's PCS or KG unit) prints the
+      "1 Pcs = N g" conversion as a second line under the product name.
+      `boxPcs` (attached when the line is billed in a box-packed product's BOX
+      unit) prints the quantity as "50 BOX" + "3 PCS" instead of 50.15 BOX. */
+  items: Array<InvoiceItem & { gramsPerPiece?: number; boxPcs?: BoxPcsDisplay }>;
   payments: InvoicePayment[];
+  /** Accepted for caller convenience (and older callers) — no longer rendered:
+      the invoice paper dropped the allocation-audit annex; the challan ledger
+      is the audit surface. */
   allocations: Array<{ id: string; customer_inventory_movement_id: string; allocated_quantity: number }>;
-  /** Pre-formatted allocation audit lines (challan numbers, grouped). Used
-      verbatim when provided; otherwise falls back to raw movement ids. */
-  allocationLines?: string[];
   /** Existing A4 document to draw INTO (combined ledger + invoice print).
       When set, the builder adds a fresh page instead of a blank document and
       leaves footer/watermark stamping to the caller. */
@@ -459,14 +473,22 @@ export interface InvoicePdfInput {
   /** Live Gujarati nickname fallback for invoices billed before it was
       snapshotted; the frozen snapshot wins when present. */
   customerGujaratiName?: string;
+  /** Live order-number (second phone) fallback for invoices billed before
+      business_snapshot carried it; the frozen snapshot wins when present. */
+  businessOrderNumber?: string;
 }
 
 export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
-  const { invoice, items, payments, allocations } = input;
+  const { invoice, items, payments } = input;
   const doc = input.reuseDoc ?? new jsPDF({ unit: 'mm', format: 'a4' });
   if (input.reuseDoc) doc.addPage();
   const biz = invoice.business_snapshot;
   const cust = invoice.customer_snapshot;
+  // CASH_MEMO: cash sale — same paper, different stamp, and no GST anything:
+  // no tax column, no tax rows, no GSTIN/PAN lines, no place of supply, no
+  // bank block (the store billed it at rate 0; payment comes via the
+  // Payments tab, like any invoice).
+  const isCash = invoice.document_type === 'CASH_MEMO';
 
   // Compact invoice header (same structure as the preview, denser metrics so
   // 8-10 item lines still fit a single A4 page).
@@ -480,30 +502,35 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
         : '',
     address: `${str(biz.address, '')} ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}`.trim(),
     metaLines: [
-      `GSTIN: ${str(biz.gst_number)}  |  PAN: ${str(biz.pan)}`,
-      `Phone: ${str(biz.phone)}  |  Email: ${str(biz.email)}`
+      // CASH_MEMO: no GST identity on the paper at all — not the business
+      // GSTIN/PAN, not the customer's, no place-of-supply (that block is
+      // GST-law machinery a cash memo doesn't carry).
+      ...(isCash
+        ? []
+        : [`GSTIN: ${str(biz.gst_number)}  |  PAN: ${str(biz.pan)}`]),
+      `Phone: ${str(biz.phone)}  |  Email: ${str(biz.email)}`,
+      ...(str(biz.order_number, '') || str(input.businessOrderNumber, '')
+        ? [`Order No: ${str(biz.order_number, '') || str(input.businessOrderNumber, '')}`]
+        : [])
     ],
-    stamp: 'TAX INVOICE',
+    stamp: isCash ? 'CASH MEMO' : 'TAX INVOICE',
     metaRight: [
-      ['Invoice No:', str(invoice.invoice_number)],
+      [isCash ? 'Memo No:' : 'Invoice No:', str(invoice.invoice_number)],
       ['Date:', fmtDate(invoice.invoice_date)],
       ['Billing Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`],
-      ['Place of Supply:', `${str(cust.state)} (${str(cust.state_code)})`]
+      ...(isCash
+        ? []
+        : [['Place of Supply:', `${str(cust.state)} (${str(cust.state_code)})`] as [string, string]])
     ]
   }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12 });
 
-  // Bill-to + allocations: one ruled 2-column grid, mirroring the preview.
-  // Allocations flow as wrapped text (not one row per link) so invoices with
-  // many challan links still fit a single page.
+  // Bill-to: one ruled full-width cell (the Gujarati nickname REPLACES the
+  // English name inline — the first cell line holds a same-height placeholder
+  // and the shaped image is drawn over it; falls back to English when
+  // absent). The old right-hand "Inventory Allocation Audit Link" column is
+  // GONE from the paper for BOTH document types — challan links live on the
+  // challan ledger, which remains the per-invoice audit surface.
   const custAddr = `${str(cust.address, '')} ${str(cust.city, '')}, ${str(cust.state, '')} - ${str(cust.postal_code, '')}`.trim();
-  const allocLines =
-    input.allocationLines && input.allocationLines.length > 0
-      ? input.allocationLines.join('\n')
-      : allocations.length === 0
-        ? 'Direct billed / No explicit dispatch links'
-        : allocations
-            .map((a) => `#${a.customer_inventory_movement_id}: ${a.allocated_quantity} units`)
-            .join(', ');
   // Gujarati nickname REPLACES the English name inline (same line, same
   // size): the first cell line holds a same-height placeholder and the
   // shaped image is drawn over it. Falls back to English when absent.
@@ -512,15 +539,16 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
-    head: [['BILLED TO (CUSTOMER SNAPSHOT)', 'INVENTORY ALLOCATION AUDIT LINK']],
+    head: [['BILLED TO (CUSTOMER SNAPSHOT)']],
     body: [[
-      `${invGuImg ? GU_NAME_PLACEHOLDER : str(cust.customer_name)}\n${custAddr}\nGSTIN: ${str(cust.gst_number, 'N/A / Unregistered')}  |  PAN: ${str(cust.pan, 'N/A')}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`,
-      `Explicitly allocated against customer inventory movements:\n${allocLines}`,
+      // CASH_MEMO: customer GSTIN/PAN never prints on a cash memo.
+      isCash
+        ? `${invGuImg ? GU_NAME_PLACEHOLDER : str(cust.customer_name)}\n${custAddr}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`
+        : `${invGuImg ? GU_NAME_PLACEHOLDER : str(cust.customer_name)}\n${custAddr}\nGSTIN: ${str(cust.gst_number, 'N/A / Unregistered')}  |  PAN: ${str(cust.pan, 'N/A')}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`,
     ]],
     theme: 'grid',
     styles: { font: SANS, fontSize: 7, textColor: INK, cellPadding: 1.5, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', fontSize: 6.5, textColor: [255, 255, 255], fillColor: INK },
-    columnStyles: { 0: { cellWidth: 112 }, 1: { cellWidth: 'auto' } },
     didDrawCell: (d) => {
       if (!invGuImg || d.section !== 'body' || d.row.index !== 0 || d.column.index !== 0) return;
       const lineH = pdfLineHeight(7);
@@ -531,6 +559,10 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   y = tableEndY(doc) + 3;
 
   // Line items: ruled Excel-style grid, dark header, strict numeric alignment.
+  // Cash memos drop the GST% column — a zero-GST memo shouldn't show a tax
+  // column at all.
+  const gstCol = !isCash;
+  const span = gstCol ? 8 : 7;
   const itemColumnStyles = {
     0: { halign: 'center' as const, cellWidth: 8 },
     2: { cellWidth: 16 },
@@ -538,22 +570,27 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     4: { halign: 'right' as const, cellWidth: 11 },
     5: { halign: 'right' as const, cellWidth: 22 },
     6: { halign: 'right' as const, cellWidth: 24 },
-    7: { halign: 'center' as const, cellWidth: 10 },
-    8: { halign: 'right' as const, fontStyle: 'bold' as const, cellWidth: 26 },
+    ...(gstCol ? { 7: { halign: 'center' as const, cellWidth: 10 } } : {}),
+    [gstCol ? 8 : 7]: { halign: 'right' as const, fontStyle: 'bold' as const, cellWidth: 26 },
   };
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
-    head: [['#', 'Item Description', 'SKU', 'Qty', 'UOM', 'Unit Price', 'Taxable', 'GST%', 'Line Total']],
+    head: [
+      [
+        '#', 'Item Description', 'HSN', 'Qty', 'UOM', 'Unit Price', 'Taxable',
+        ...(gstCol ? ['GST%'] : []), 'Line Total'
+      ]
+    ],
     body: items.map((it, idx) => [
       String(idx + 1),
-      str(it.product_name_snapshot),
-      str(it.sku_snapshot),
-      String(it.quantity),
+      withPcsNote(str(it.product_name_snapshot), it.gramsPerPiece),
+      str(it.hsn_snapshot),
+      formatBoxPcsQty(it.quantity, str(it.uom_snapshot, 'PCS'), it.boxPcs),
       str(it.uom_snapshot),
       rs(it.unit_price),
       rs(it.taxable_amount),
-      `${it.gst_rate}%`,
+      ...(gstCol ? [`${it.gst_rate}%`] : []),
       rs(it.line_total)
     ]),
     theme: 'grid',
@@ -574,22 +611,24 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
     body: [
-      [{ content: 'Taxable Amount:', colSpan: 8, styles: { halign: 'right' as const } }, rs(invoice.taxable_amount)],
+      // CASH_MEMO: nothing on the paper is "taxable" — the same figure
+      // labels as Subtotal instead.
+      [{ content: isCash ? 'Subtotal:' : 'Taxable Amount:', colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.taxable_amount)],
       ...(invoice.cgst > 0
-        ? [[{ content: `CGST (${halfRate}%):`, colSpan: 8, styles: { halign: 'right' as const } }, rs(invoice.cgst)]]
+        ? [[{ content: `CGST (${halfRate}%):`, colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.cgst)]]
         : []),
       ...(invoice.sgst > 0
-        ? [[{ content: `SGST (${halfRate}%):`, colSpan: 8, styles: { halign: 'right' as const } }, rs(invoice.sgst)]]
+        ? [[{ content: `SGST (${halfRate}%):`, colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.sgst)]]
         : []),
       ...(invoice.igst > 0
-        ? [[{ content: `IGST (${totalRate}%, Inter-state):`, colSpan: 8, styles: { halign: 'right' as const } }, rs(invoice.igst)]]
+        ? [[{ content: `IGST (${totalRate}%, Inter-state):`, colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.igst)]]
         : []),
       ...(invoice.other_charges > 0
-        ? [[{ content: 'Other / Freight Charges:', colSpan: 8, styles: { halign: 'right' as const } }, rs(invoice.other_charges)]]
+        ? [[{ content: 'Other / Freight Charges:', colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.other_charges)]]
         : []),
-      [{ content: 'Grand Total:', colSpan: 8, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } }, { content: rs(invoice.grand_total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }],
-      [{ content: 'Total Amount Paid:', colSpan: 8, styles: { halign: 'right' as const } }, rs(totalPaid)],
-      [{ content: 'Outstanding Balance:', colSpan: 8, styles: { halign: 'right' as const, fontStyle: 'bold' as const } }, { content: rs(outstanding), styles: { fontStyle: 'bold' as const } }],
+      [{ content: 'Grand Total:', colSpan: span, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } }, { content: rs(invoice.grand_total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }],
+      [{ content: 'Total Amount Paid:', colSpan: span, styles: { halign: 'right' as const } }, rs(totalPaid)],
+      [{ content: 'Outstanding Balance:', colSpan: span, styles: { halign: 'right' as const, fontStyle: 'bold' as const } }, { content: rs(outstanding), styles: { fontStyle: 'bold' as const } }],
     ],
     theme: 'grid',
     styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
@@ -607,25 +646,39 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   });
   y = tableEndY(doc) + 3;
 
-  // Bank + notes: ruled label/value grid.
+  // Bank + notes: ruled label/value grid. Cash memos carry no bank block —
+  // they were settled in cash at the counter; notes still print.
   const bank = invoice.bank_snapshot;
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    head: [['BANK REMITTANCE DETAILS (PERSISTED SNAPSHOT)', '']],
-    body: [
-      ['Bank Name', str(bank.bank_name)],
-      ['A/C Number', str(bank.bank_account_number)],
-      ['IFSC Code', str(bank.ifsc)],
-      ['Branch', str(bank.branch)],
-      ...(invoice.notes ? [[{ content: 'Notes', styles: { fontStyle: 'italic' as const } }, invoice.notes]] : []),
-    ],
-    theme: 'grid',
-    styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { fontStyle: 'bold', fontSize: 7, textColor: [255, 255, 255], fillColor: INK },
-    columnStyles: { 0: { cellWidth: 62 }, 1: { cellWidth: 'auto' } },
-  });
-  y = tableEndY(doc) + 3;
+  if (isCash) {
+    if (invoice.notes) {
+      autoTable(doc, {
+        startY: y,
+        margin: { left: MARGIN, right: MARGIN },
+        body: [[{ content: `Notes: ${invoice.notes}`, styles: { fontStyle: 'italic' as const, halign: 'left' as const } }]],
+        theme: 'grid',
+        styles: { font: SANS, fontSize: 7.5, textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
+      });
+      y = tableEndY(doc) + 3;
+    }
+  } else {
+    autoTable(doc, {
+      startY: y,
+      margin: { left: MARGIN, right: MARGIN },
+      head: [['BANK REMITTANCE DETAILS (PERSISTED SNAPSHOT)', '']],
+      body: [
+        ['Bank Name', str(bank.bank_name)],
+        ['A/C Number', str(bank.bank_account_number)],
+        ['IFSC Code', str(bank.ifsc)],
+        ['Branch', str(bank.branch)],
+        ...(invoice.notes ? [[{ content: 'Notes', styles: { fontStyle: 'italic' as const } }, invoice.notes]] : []),
+      ],
+      theme: 'grid',
+      styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
+      headStyles: { fontStyle: 'bold', fontSize: 7, textColor: [255, 255, 255], fillColor: INK },
+      columnStyles: { 0: { cellWidth: 62 }, 1: { cellWidth: 'auto' } },
+    });
+    y = tableEndY(doc) + 3;
+  }
 
   if (activePayments.length > 0) {
     y = sectionLabel(doc, 'Payment Receipts Applied Against This Invoice', y);
@@ -664,7 +717,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   doc.text(str(biz.business_name).substring(0, 40), PAGE_W - MARGIN, y + 12, { align: 'right' });
 
   if (!input.skipFooterStamp) {
-    stampFooter(doc, 'Maruti Infotech - Tax Invoice', str(invoice.invoice_number));
+    stampFooter(doc, isCash ? 'Maruti Infotech - Cash Memo' : 'Maruti Infotech - Tax Invoice', str(invoice.invoice_number));
     drawWatermark(doc, input.logoDataUrl, 210, 297);
   }
   return doc;
@@ -696,6 +749,11 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   if (input.reuseDoc) doc.addPage();
   const biz = input.business;
   const bizPhone = str(biz.phone, '');
+  const bizOrder = str(biz.order_number, '');
+  // CASH_MEMO: the ledger rides with the memo and carries no GST identity —
+  // no business GSTIN/PAN line, GST-jargon labels relabelled to plain money
+  // terms (the invoice part already strips its own via buildInvoicePdf).
+  const isCash = invoice.document_type === 'CASH_MEMO';
 
   let y = businessHeader(doc, {
     name: str(biz.business_name || biz.legal_name, 'Business'),
@@ -707,12 +765,13 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
         : '',
     address: `${str(biz.address, '')} ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}`.trim(),
     metaLines: [
-      `GSTIN: ${str(biz.gst_number)}  |  PAN: ${str(biz.pan)}`,
-      ...(bizPhone ? [`Phone: ${bizPhone}`] : [])
+      ...(isCash ? [] : [`GSTIN: ${str(biz.gst_number)}  |  PAN: ${str(biz.pan)}`]),
+      ...(bizPhone ? [`Phone: ${bizPhone}`] : []),
+      ...(bizOrder ? [`Order No: ${bizOrder}`] : [])
     ],
     stamp: 'CHALLAN LEDGER',
     metaRight: [
-      ['Invoice No:', str(invoice.invoice_number)],
+      [isCash ? 'Memo No:' : 'Invoice No:', str(invoice.invoice_number)],
       ['Invoice Date:', fmtDate(invoice.invoice_date)],
       ['Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`]
     ]
@@ -734,9 +793,17 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   // moved"). Returned quantities carry a leading minus so the paper itself
   // shows what came back.
   const qtyCell = (n: number) => String(roundCurrency(n));
+  // Box-packed BOX quantities print as whole boxes + loose pieces ("50 BOX" /
+  // "3 PCS") instead of a fractional "50.15 BOX". UOM keeps its own column, so
+  // whole quantities stay bare numbers.
+  const splitQtyCell = (qty: number, box?: BoxPcsDisplay | null) => {
+    const lines = boxPcsQuantityLines(qty, box);
+    if (!lines) return qtyCell(qty);
+    return lines.map((l) => `${roundCurrency(l.qty)} ${l.unit}`).join('\n');
+  };
   type LedgerRow = InvoiceLedgerModel['rows'][number];
   const signedQty = (r: LedgerRow) =>
-    r.kind === 'RETURN' ? `-${qtyCell(r.quantity)}` : qtyCell(r.quantity);
+    splitQtyCell(r.kind === 'RETURN' ? -r.quantity : r.quantity, r.boxPcs);
   type ChallanCell = string | { content: string; rowSpan?: number; colSpan?: number; styles?: Record<string, unknown> };
   const bfRows = model.rows.filter((r) => r.broughtForward);
   const periodRows = model.rows.filter((r) => !r.broughtForward);
@@ -755,6 +822,8 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
     const cell = ledgerWeightCell(r.weightKg);
     return r.kind === 'RETURN' && r.weightKg !== null ? `-${cell}` : cell;
   };
+  // Piece-mapped rows carry their conversion on the paper itself — see the
+  // module-level `withPcsNote` (the same note the tax invoice lines print).
   const pushChallanGroups = (rows: LedgerRow[]) => {
     let i = 0;
     while (i < rows.length) {
@@ -765,13 +834,18 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
         { content: fmtDate(rows[i].date), rowSpan: span },
         { content: rows[i].challanRef, rowSpan: span },
         { content: rows[i].kind, rowSpan: span },
-        rows[i].productName,
+        withPcsNote(rows[i].productName, rows[i].gramsPerPiece),
         signedQty(rows[i]),
         rows[i].unitCode,
         signedWeightCell(rows[i])
       ]);
       for (let k = i + 1; k < j; k++) {
-        challanBody.push([rows[k].productName, signedQty(rows[k]), rows[k].unitCode, signedWeightCell(rows[k])]);
+        challanBody.push([
+          withPcsNote(rows[k].productName, rows[k].gramsPerPiece),
+          signedQty(rows[k]),
+          rows[k].unitCode,
+          signedWeightCell(rows[k])
+        ]);
       }
       i = j;
     }
@@ -801,16 +875,18 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   y = tableEndY(doc) + 6;
 
   // Billing summary — per invoice line: net quantity ties to the money.
+  // Cash memos drop the GST word "Taxable Value" for plain "Amount" — the
+  // whole line value is the amount, nothing is extracted for tax.
   y = sectionLabel(doc, 'Net Quantity Billed (Delivery - Return)', y);
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
-    head: [['Product', 'Delivered', 'Returned', 'Net', 'UOM', 'Rate', 'Taxable Value']],
+    head: [['Product', 'Delivered', 'Returned', 'Net', 'UOM', 'Rate', isCash ? 'Amount' : 'Taxable Value']],
     body: model.summaries.map((s) => [
-      s.productName,
-      qtyCell(s.deliveredQty),
-      qtyCell(s.returnedQty),
-      qtyCell(s.netQty),
+      withPcsNote(s.productName, s.gramsPerPiece),
+      splitQtyCell(s.deliveredQty, s.boxPcs),
+      splitQtyCell(s.returnedQty, s.boxPcs),
+      splitQtyCell(s.netQty, s.boxPcs),
       s.unitCode,
       rs(s.rate),
       rs(s.taxableValue)
@@ -833,12 +909,13 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   });
   y = tableEndY(doc) + 4;
 
-  // Money tie-out: the same totals the tax invoice carries.
+  // Money tie-out: the same totals the document's invoice/cash memo carries
+  // (cash memos label the figure Subtotal — see buildInvoicePdf).
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
     body: [
-      [{ content: 'Taxable Amount:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.taxable_amount)],
+      [{ content: isCash ? 'Subtotal:' : 'Taxable Amount:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.taxable_amount)],
       ...(invoice.cgst > 0
         ? [[{ content: 'CGST:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.cgst)]]
         : []),
@@ -859,6 +936,48 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   });
   y = tableEndY(doc) + 4;
 
+  // Outstanding summary — the collection aid: month-wise unsettled balance
+  // from bills older than this one, then this bill's own row, closing with
+  // ONE high-level number: the total still to settle till now, this bill
+  // included. Whoever holds the ledger never has to add anything up.
+  const po = model.previousOutstanding;
+  if (po.months.length > 0 || po.currentMonth) {
+    y = sectionLabel(doc, 'Outstanding Summary (Previous Months + This Bill)', y);
+    autoTable(doc, {
+      startY: y,
+      margin: { left: MARGIN, right: MARGIN },
+      head: [['Month', 'Bills', 'Yet To Settle']],
+      body: [
+        ...po.months.map((m) => [m.label, String(m.invoiceCount), rs(m.outstanding)]),
+        ...(po.currentMonth
+          ? [[
+              { content: po.currentMonth.label, styles: { fontStyle: 'bold' as const } },
+              { content: String(po.currentMonth.invoiceCount), styles: { fontStyle: 'bold' as const, halign: 'right' as const } },
+              { content: rs(po.currentMonth.outstanding), styles: { fontStyle: 'bold' as const, halign: 'right' as const } }
+            ]]
+          : [])
+      ],
+      foot: [
+        ...(po.months.length > 0
+          ? [[
+              { content: 'Total - Previous Months', colSpan: 2, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } },
+              { content: rs(po.total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }
+            ]]
+          : []),
+        [
+          { content: 'Total Pending Till Now', colSpan: 2, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } },
+          { content: rs(po.totalPending), styles: { fontStyle: 'bold' as const, fillColor: WASH } }
+        ]
+      ],
+      theme: 'grid',
+      styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
+      headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
+      footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
+      columnStyles: { 1: { halign: 'right' as const }, 2: { halign: 'right' as const } }
+    });
+    y = tableEndY(doc) + 4;
+  }
+
   if (y > 250) {
     doc.addPage();
     y = 16;
@@ -875,7 +994,7 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   doc.text(str(biz.business_name).substring(0, 40), PAGE_W - MARGIN, y + 12, { align: 'right' });
 
   if (input.finalizeStamp !== false) {
-    stampFooter(doc, 'Maruti Infotech - Challan Ledger', str(invoice.invoice_number));
+    stampFooter(doc, isCash ? 'Maruti Infotech - Cash Memo Ledger' : 'Maruti Infotech - Challan Ledger', str(invoice.invoice_number));
     drawWatermark(doc, input.logoDataUrl, 210, 297);
   }
   return doc;
@@ -885,7 +1004,13 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
 export function buildInvoiceWithLedgerPdf(ledgerInput: InvoiceLedgerPdfInput, invoiceInput: InvoicePdfInput): jsPDF {
   const doc = buildInvoiceLedgerPdf({ ...ledgerInput, finalizeStamp: false });
   buildInvoicePdf({ ...invoiceInput, reuseDoc: doc, skipFooterStamp: true });
-  stampFooter(doc, 'Maruti Infotech - Challan Ledger + Tax Invoice', str(ledgerInput.invoice.invoice_number));
+  stampFooter(
+    doc,
+    ledgerInput.invoice.document_type === 'CASH_MEMO'
+      ? 'Maruti Infotech - Cash Memo Ledger + Cash Memo'
+      : 'Maruti Infotech - Challan Ledger + Tax Invoice',
+    str(ledgerInput.invoice.invoice_number)
+  );
   drawWatermark(doc, ledgerInput.logoDataUrl, 210, 297);
   return doc;
 }
@@ -906,6 +1031,9 @@ export interface ChallanPdfInput {
     movement_date?: string;
   };
   challanDate: string;
+  /** 'hh:mm AM/PM' display time printed under the challan date (Kolkata
+      clock); omitted keeps the info box date-only. */
+  challanTime?: string;
   /** 'dispatch' (company → customer) or 'return' (customer → company). */  direction?: 'dispatch' | 'return';
   /** Current business logo data URL (PNG/JPEG). Drawn as a centred watermark
       on every page when present. */
@@ -918,6 +1046,11 @@ export interface ChallanPdfInput {
         the Weight column blank for plain count-priced lines. BOX lines never
         carry grams — they count in the Box column only. */
     grams?: number | null;
+    /** Grams per ONE piece from the product's piece-weight mapping — printed
+        under the product name as "1 Pcs = 500 g" so the slip shows the
+        conversion it used. Only meaningful together with `grams`; null keeps
+        the name single-line. */
+    gramsPerPc?: number | null;
   }>;
 }
 
@@ -955,14 +1088,21 @@ function guLabel(
   return img;
 }
 
-export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
-  const { business: biz, customer: cust, primaryMovement: mov, itemRows } = input;
+/** Number of A6 pages one challan copy spans — 10 fixed item rows per page. */
+function challanPageCount(itemRowCount: number): number {
+  return Math.max(1, Math.ceil(itemRowCount / 10));
+}
+
+/**
+ * Header band + info box — drawn on the FIRST page of each copy only.
+ * Continuation pages carry just the grid, like the printed booklet.
+ * W and M arrive pre-shifted from drawChallanCopyPage (W carries the double
+ * column offset — see the pairing note there) so the same code serves either
+ * A6 column of an A5 two-up sheet.
+ */
+function drawChallanHeaderBox(doc: jsPDF, input: ChallanPdfInput, W: number, M: number): void {
+  const { business: biz, customer: cust, primaryMovement: mov } = input;
   const isReturn = input.direction === 'return';
-  // Same compact A6 booklet size the challan has always used.
-  const W = 105;
-  const PAGE_H = 148;
-  const M = 8;
-  const doc = new jsPDF({ unit: 'mm', format: 'a6' });
 
   // ---- Header band: title left, Gujarati business name centre, phone right ----
   // Title and Ph.No share the same font, size, weight and baseline so the
@@ -986,20 +1126,40 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
 
   const phone = str(biz.phone, '');
   if (phone) {
-    const phoneText = phone.substring(0, 18);
     // Re-assert the header style: the centred-name fallback above bumps the
     // font size, and the phone must stay identical to the title.
     doc.setFont(SANS, 'bold');
     doc.setFontSize(8);
     doc.setTextColor(...INK);
-    doc.text(phoneText, W - M, y, { align: 'right' });
-    const numW = doc.getTextWidth(phoneText);
-    doc.text('Ph.No :', W - M - numW - 3, y, { align: 'right' });
+    const orderNo = str(biz.order_number, '');
+    if (orderNo) {
+      // Beside the phone, same row: "Ph.No : x  |  Order No. : y". The pair
+      // is long, so it steps down half a point at a time to stay clear of
+      // the title on the left (and never crosses the right margin).
+      const combined = `Ph.No : ${phone.substring(0, 18)}  |  Order No. : ${orderNo.substring(0, 18)}`;
+      let hs = 8;
+      doc.setFontSize(hs);
+      // Width BUDGET, not a position: the row may span from the title's end
+      // (M + ~30) to the right margin (W - M), i.e. W - 2*M - 30. That form
+      // is column-invariant — `W - M - 38` (its x0=0 equivalent) grows with
+      // the column offset and let the right booklet copy keep 8pt, running
+      // its row over the title.
+      while (doc.getTextWidth(combined) > W - 2 * M - 30 && hs > 6.5) {
+        hs -= 0.5;
+        doc.setFontSize(hs);
+      }
+      doc.text(combined, W - M, y, { align: 'right' });
+    } else {
+      const phoneText = phone.substring(0, 18);
+      doc.text(phoneText, W - M, y, { align: 'right' });
+      const numW = doc.getTextWidth(phoneText);
+      doc.text('Ph.No :', W - M - numW - 3, y, { align: 'right' });
+    }
   }
 
-  // ---- Info box: customer (left) | challan number + date (right) ----
+  // ---- Info box: customer (left) | challan number + date + time (right) ----
   const boxTop = 20;
-  const boxH = 14;
+  const boxH = 15;
   const boxMid = M + 52;
   doc.setDrawColor(...INK);
   doc.setLineWidth(0.4);
@@ -1010,25 +1170,33 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
   const guName = (cust.gujarati_name ?? '').trim();
   const custGuImg = guName ? gujaratiInlineImage(guName, 8, boxMid - M - 14) : null;
 
-  // Left: નામ (customer — Gujarati nickname when present) and સરનામું (address).
-  const nameLbl = guLabel(doc, 'નામ:', M + 2.5, boxTop + 5.5, 7.5, 'left', 12);
+  // Left, top to bottom: નામ (customer — Gujarati nickname when present),
+  // મોબાઈલ (mobile) and સરનામું (address) — the phone sits between name and
+  // address exactly as the booklet asks for it.
+  const nameLbl = guLabel(doc, 'નામ:', M + 2.5, boxTop + 4.6, 7.5, 'left', 12);
   const nameX = M + 2.5 + (nameLbl ? nameLbl.w + 1.5 : 9);
   doc.setFont(SANS, 'bold');
   doc.setFontSize(8);
   doc.setTextColor(...INK);
   if (custGuImg) {
-    doc.addImage(custGuImg.dataUrl, 'PNG', nameX, boxTop + 5.5 - (8 * 25.4) / 72 + (pdfLineHeight(8) - custGuImg.h) / 2, custGuImg.w, custGuImg.h);
+    doc.addImage(custGuImg.dataUrl, 'PNG', nameX, boxTop + 4.6 - (8 * 25.4) / 72 + (pdfLineHeight(8) - custGuImg.h) / 2, custGuImg.w, custGuImg.h);
   } else {
-    doc.text(str(guName || cust.customer_name, 'Customer').substring(0, 34), nameX, boxTop + 5.5);
+    doc.text(str(guName || cust.customer_name, 'Customer').substring(0, 34), nameX, boxTop + 4.6);
   }
-  const addrLbl = guLabel(doc, 'સરનામું:', M + 2.5, boxTop + 11.5, 7.5, 'left', 17);
-  const addrX = M + 2.5 + (addrLbl ? addrLbl.w + 1.5 : 14);
+  const mobLbl = guLabel(doc, 'મોબાઈલ:', M + 2.5, boxTop + 9.3, 7.5, 'left', 14);
+  const mobX = M + 2.5 + (mobLbl ? mobLbl.w + 1.5 : 13);
   doc.setFont(SANS, 'normal');
   doc.setFontSize(7.5);
+  doc.text(str(cust.mobile, '') || '-', mobX, boxTop + 9.3);
+  const addrLbl = guLabel(doc, 'સરનામું:', M + 2.5, boxTop + 13.8, 7.5, 'left', 17);
+  const addrX = M + 2.5 + (addrLbl ? addrLbl.w + 1.5 : 14);
   const addrText = str(cust.address, '') || str(cust.city, '-');
-  doc.text(doc.splitTextToSize(addrText, boxMid - addrX - 2)[0] || addrText, addrX, boxTop + 11.5);
+  doc.text(doc.splitTextToSize(addrText, boxMid - addrX - 2)[0] || addrText, addrX, boxTop + 13.8);
 
-  // Right: ચલન નં. (challan number, prominent) and તારીખ (date).
+  // Right, top to bottom: ચલન નં. (challan number, prominent) and તારીખ —
+  // the date, then a | and the clock time on the SAME line. The pair is the
+  // longest stamp on the box, so it steps down half a point at a time to
+  // stay inside the right border rather than clip the clock.
   const noLbl = guLabel(doc, 'ચલન નં.:', boxMid + 2.5, boxTop + 6, 7.5, 'left', 16);
   const noX = boxMid + 2.5 + (noLbl ? noLbl.w + 1.5 : 13);
   doc.setFont(MONO, 'bold');
@@ -1036,10 +1204,52 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
   doc.setTextColor(...INK);
   doc.text(str(mov.reference_id).substring(0, 14), noX, boxTop + 6);
   const dateLbl = guLabel(doc, 'તારીખ:', boxMid + 2.5, boxTop + 11.5, 7.5, 'left', 14);
-  const dateX = boxMid + 2.5 + (dateLbl ? dateLbl.w + 1.5 : 11);
+  const dateX = boxMid + 2.5 + (dateLbl ? dateLbl.w + 1.5 : 7);
   doc.setFont(SANS, 'normal');
-  doc.setFontSize(8);
-  doc.text(str(input.challanDate).substring(0, 22), dateX, boxTop + 11.5);
+  const whenText = str(input.challanTime, '')
+    ? `${str(input.challanDate)} | ${str(input.challanTime)}`
+    : str(input.challanDate);
+  let dateSize = 8;
+  doc.setFontSize(dateSize);
+  while (doc.getTextWidth(whenText) > W - M - dateX - 1.2 && dateSize > 6.5) {
+    dateSize -= 0.5;
+    doc.setFontSize(dateSize);
+  }
+  doc.text(whenText.substring(0, 24), dateX, boxTop + 11.5);
+}
+
+/**
+ * Draws ONE copy of the challan — page `pageIndex` of `pageCount` — onto the
+ * CURRENT page of `doc`, with every x-position shifted `x0` mm right. Shared
+ * body of both builders: the single A6 challan passes x0=0; the A5 two-up
+ * booklet draws it twice on the same sheet (x0=0 customer copy, x0=105 office
+ * copy). Footer stamps and watermarks are the caller's job — they iterate
+ * every page themselves.
+ */
+function drawChallanCopyPage(
+  doc: jsPDF,
+  input: ChallanPdfInput,
+  x0: number,
+  pageIndex: number,
+  pageCount: number
+): void {
+  const isReturn = input.direction === 'return';
+  const { itemRows } = input;
+  // Same compact A6 booklet geometry the challan has always used. W and M are
+  // shadowed so every x-expression below shifts as a block onto the right
+  // half of a shared sheet. The pairing is deliberate: the body mixes W and M
+  // in exactly three shapes — left-anchored `M + k`, right-anchored `W - M`
+  // and centred `W / 2` — plus widths of the form `W - 2 * M`. W carrying a
+  // DOUBLE offset (105 + 2*x0) satisfies all of them at once:
+  //   M + k     → 8 + x0 + k     (shifts with the column)
+  //   W - M - k → 97 + x0 - k    (shifts with the column)
+  //   W / 2     → 52.5 + x0      (centres in the column)
+  //   W - 2 * M → 89             (stays an invariant width)
+  const W = 105 + 2 * x0;
+  const PAGE_H = 148;
+  const M = 8 + x0;
+  const firstPage = pageIndex === 0;
+  if (firstPage) drawChallanHeaderBox(doc, input, W, M);
 
   // ---- Items grid: # | Prod Name | Box | Pcs | Weight — fixed 10 rows/page ----
   // The body always spans exactly 10 evenly distributed rows (blank ruled
@@ -1087,23 +1297,20 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
     doc.line(colX[0], top + rowH, colX[5], top + rowH);
   };
 
-  // Table starts flush under the info box — no gap between them.
-  let gridTop = boxTop + boxH;
+  // Page 0 puts the grid flush under the info box — no gap between them;
+  // continuation pages start it at the top margin (booklet style).
+  const gridTop = firstPage ? 35 : 10; // 35 = boxTop(20) + boxH(15)
   drawGridHead(gridTop);
   let ty = gridTop + headH;
-  let rowInPage = 0;
+
+  // This page's slice of the item rows. Both booklet copies paginate in
+  // lockstep because every copy spans the same pageCount.
+  const pageRows = itemRows.slice(pageIndex * BODY_ROWS, (pageIndex + 1) * BODY_ROWS);
 
   doc.setFont(SANS, 'normal');
   doc.setFontSize(7.5);
-  itemRows.forEach((r, i) => {
-    if (rowInPage === BODY_ROWS) {
-      strokeFrame(gridTop, ty); // close the completed page
-      doc.addPage();
-      gridTop = 10;
-      drawGridHead(gridTop);
-      ty = gridTop + headH;
-      rowInPage = 0;
-    }
+  pageRows.forEach((r, k) => {
+    const i = pageIndex * BODY_ROWS + k; // global row index for the # column
     const boxLine = isBoxRow(r);
     doc.setFont(SANS, 'normal');
     doc.setTextColor(...INK);
@@ -1111,7 +1318,22 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
     // holding the paper sees at a glance that these goods came BACK.
     const sign = isReturn ? '-' : '';
     doc.text(String(i + 1), (colX[0] + colX[1]) / 2, ty + 3.6, { align: 'center' });
-    doc.text(str(r.productName, '-').substring(0, 30), colX[1] + 1.5, ty + 3.6);
+    // Piece-mapped lines show their conversion on the slip itself: the
+    // product name gets a second, smaller line "1 Pcs = 500 g" so the
+    // reader sees both the transferred piece count (Pcs column) and how
+    // that turns into the KG weight (Weight column) without the product
+    // master at hand.
+    const pcsNote = !boxLine && r.grams != null && r.gramsPerPc != null ? r.gramsPerPc : null;
+    if (pcsNote !== null) {
+      doc.text(str(r.productName, '-').substring(0, 30), colX[1] + 1.5, ty + 2.4);
+      doc.setFontSize(5.5);
+      doc.setTextColor(...MUTED);
+      doc.text(`1 Pcs = ${Number(pcsNote.toFixed(3))} g`, colX[1] + 1.5, ty + 5.0);
+      doc.setFontSize(7.5);
+      doc.setTextColor(...INK);
+    } else {
+      doc.text(str(r.productName, '-').substring(0, 30), colX[1] + 1.5, ty + 3.6);
+    }
     if (boxLine) {
       // Box-dispatched line: the count goes in the Box column; Pcs and
       // Weight stay blank (a dash) per the booklet's one-column rule.
@@ -1131,12 +1353,18 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
     }
     rowRule(ty);
     ty += rowH;
-    rowInPage++;
   });
   // Blank ruled rows complete the fixed 10-row body (booklet style).
-  for (; rowInPage < BODY_ROWS; rowInPage++) {
+  for (let k = pageRows.length; k < BODY_ROWS; k++) {
     rowRule(ty);
     ty += rowH;
+  }
+
+  // More pages follow for this copy: close the frame and stop — totals,
+  // notice and signatures belong to the last page only.
+  if (pageIndex < pageCount - 1) {
+    strokeFrame(gridTop, ty);
+    return;
   }
 
   // Totals row: કુલ | Σ Box | Σ Pcs | Σ Weight (KG). Each column totals its
@@ -1186,10 +1414,10 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
 
   // ---- Signatures: માલ લેનારની સહી (far left) / માલ આપનારની સહી (far right),
   //      pinned to the bottom of the page so no dead space remains ----
-  if (ty + 3 > PAGE_H - 3) {
-    doc.addPage();
-    ty = 12;
-  }
+  // The old addPage safety net is a clamp now: with the fixed 10-row body the
+  // notice can never overflow, and in booklet mode a mid-copy addPage would
+  // desync the two copies' shared pages.
+  if (ty + 3 > PAGE_H - 3) ty = PAGE_H - 13;
   const sigY = Math.max(ty + 1, PAGE_H - 10);
   const leftSig = guLabel(doc, 'માલ લેનારની સહી', M, sigY, 7.5, 'left', 30);
   const leftSigEnd = M + (leftSig ? leftSig.w + 2 : 30);
@@ -1200,9 +1428,54 @@ export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
   // mirrored with the left side (label, then underscores).
   guLabel(doc, 'માલ આપનારની સહી', W - M - 18, sigY, 7.5, 'right', 30);
   doc.line(W - M - 16, sigY + 1, W - M, sigY + 1);
+}
 
-  stampFooter(doc, `Maruti Infotech - ${isReturn ? 'Return' : 'Delivery'} Challan ${str(mov.reference_id)}`, '', { h: PAGE_H - 3, margin: M, width: W }, []);
-  drawWatermark(doc, input.logoDataUrl, W, PAGE_H);
+/** Shared footer stamp text: brand + slip kind + challan reference. */
+function challanFooterLabel(input: ChallanPdfInput): string {
+  return `Maruti Infotech - ${input.direction === 'return' ? 'Return' : 'Delivery'} Challan ${str(input.primaryMovement.reference_id)}`;
+}
+
+export function buildChallanPdf(input: ChallanPdfInput): jsPDF {
+  const doc = new jsPDF({ unit: 'mm', format: 'a6' });
+  const pageCount = challanPageCount(input.itemRows.length);
+  for (let p = 0; p < pageCount; p++) {
+    if (p > 0) doc.addPage();
+    drawChallanCopyPage(doc, input, 0, p, pageCount);
+  }
+  stampFooter(doc, challanFooterLabel(input), '', { h: 145, margin: 8, width: 105 }, []);
+  drawWatermark(doc, input.logoDataUrl, 105, 148);
+  return doc;
+}
+
+/**
+ * Print challan as an A5 LANDSCAPE sheet carrying TWO copies side by side —
+ * the left half goes to the customer, the right half stays with the shop.
+ * Both copies share every A5 page (paginated in lockstep); a faint dashed
+ * rule marks the cut line down the middle and the footers label each half.
+ */
+export function buildChallanBookletPdf(input: ChallanPdfInput): jsPDF {
+  const doc = new jsPDF({ unit: 'mm', format: 'a5', orientation: 'landscape' }); // 210 × 148
+  const pageCount = challanPageCount(input.itemRows.length);
+  const label = challanFooterLabel(input);
+  for (let p = 0; p < pageCount; p++) {
+    if (p > 0) doc.addPage();
+    drawChallanCopyPage(doc, input, 0, p, pageCount); // left: customer copy
+    drawChallanCopyPage(doc, input, 105, p, pageCount); // right: office copy
+    // Dashed cut line between the two halves, clear of header and footer.
+    doc.setDrawColor(...LINE);
+    doc.setLineWidth(0.25);
+    doc.setLineDashPattern([0.8, 0.9], 0);
+    doc.line(105, 5, 105, 143);
+    doc.setLineDashPattern([], 0);
+  }
+  // stampFooter/drawWatermark iterate every page themselves, so one call per
+  // column stamps the whole booklet. `width` is only ever read as
+  // `width - margin` (the right-aligned text edge), so the right copy passes
+  // width 315 → right text lands at 315 - 113 = 202, its own right margin.
+  stampFooter(doc, label, 'CUSTOMER COPY', { h: 145, margin: 8, width: 105 }, []);
+  stampFooter(doc, label, 'OFFICE COPY', { h: 145, margin: 113, width: 315 }, []);
+  drawWatermark(doc, input.logoDataUrl, 105, 148, 0);
+  drawWatermark(doc, input.logoDataUrl, 105, 148, 105);
   return doc;
 }
 
@@ -1242,12 +1515,16 @@ export function buildMovementLedgerPdf(input: MovementLedgerPdfInput): jsPDF {
   const { business: biz } = input;
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const bizPhone = str(biz.phone, '');
+  const bizOrder = str(biz.order_number, '');
 
   let y = businessHeader(doc, {
     name: str(biz.business_name, 'Business'),
     sub: '',
     address: `${str(biz.address, '')} ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}, India`.trim(),
-    metaLines: bizPhone ? [`Contact: ${bizPhone}`] : [],
+    metaLines: [
+      ...(bizPhone ? [`Contact: ${bizPhone}`] : []),
+      ...(bizOrder ? [`Order No: ${bizOrder}`] : [])
+    ],
     stamp: 'MOVEMENT LEDGER',
     metaRight: [
       ['Customer:', str(input.customerName).substring(0, 30)],
@@ -1313,6 +1590,106 @@ export function buildMovementLedgerPdf(input: MovementLedgerPdfInput): jsPDF {
     ...(bizPhone ? [`Contact: ${bizPhone}`] : []),
   ];
   stampFooter(doc, `Maruti Infotech - Movement Ledger ${str(input.customerName).substring(0, 30)}`, '', { h: 290, margin: MARGIN, width: PAGE_W }, footerExtras);
+  drawWatermark(doc, input.logoDataUrl, 210, 297);
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// PARTY PAYMENT REPORT (one PDF, every party — collections overview)
+// ---------------------------------------------------------------------------
+export interface PartyPaymentPdfInput {
+  business: BusinessSettings;
+  /** Display date of the report itself, e.g. '15-01-2026' (printed top-right). */
+  reportDate: string;
+  /** When the report covers a date range: '01-01-2026 to 31-01-2026' (printed
+      under the report date). Absent = all-time. */
+  periodLabel?: string;
+  /** One row per party — pre-sorted (name A→Z) by buildPartyPaymentRows. */
+  rows: Array<{
+    customerName: string;
+    customerNumber: string;
+    mobile: string;
+    billCount: number;
+    totalBilled: number;
+    totalPaid: number;
+    balance: number;
+  }>;
+  /** Current business logo data URL (PNG/JPEG). Drawn as a centred watermark. */
+  logoDataUrl?: string;
+}
+
+export function buildPartyPaymentReportPdf(input: PartyPaymentPdfInput): jsPDF {
+  const { business: biz } = input;
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const bizPhone = str(biz.phone, '');
+  const bizOrder = str(biz.order_number, '');
+
+  businessHeader(doc, {
+    name: str(biz.business_name, 'Business'),
+    sub: '',
+    address: `${str(biz.address, '')} ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}, India`.trim(),
+    metaLines: [
+      ...(bizPhone ? [`Contact: ${bizPhone}`] : []),
+      ...(bizOrder ? [`Order No: ${bizOrder}`] : [])
+    ],
+    stamp: 'PARTY PAYMENT REPORT',
+    metaRight: [
+      ['Report Date:', str(input.reportDate)],
+      ...(input.periodLabel ? [['Period:', str(input.periodLabel)] as [string, string]] : []),
+      ['Parties:', String(input.rows.length)]
+    ]
+  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12 });
+
+  autoTable(doc, {
+    startY: 36,
+    margin: { left: MARGIN, right: MARGIN },
+    head: [['#', 'Party Name', 'Mobile', 'Bills', 'Total Billed', 'Total Paid', 'Balance']],
+    body: input.rows.length > 0
+      ? input.rows.map((r, i) => [
+          String(i + 1),
+          r.customerName,
+          str(r.mobile, '-'),
+          String(r.billCount),
+          rs(r.totalBilled),
+          rs(r.totalPaid),
+          rs(r.balance)
+        ])
+      : [['', '', '', '', 'No parties to report yet', '', '']],
+    foot: [[
+      { content: 'TOTAL', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: WASH } },
+      {
+        content: rs(input.rows.reduce((s, r) => s + r.totalBilled, 0)),
+        styles: { fontStyle: 'bold', fillColor: WASH }
+      },
+      {
+        content: rs(input.rows.reduce((s, r) => s + r.totalPaid, 0)),
+        styles: { fontStyle: 'bold', fillColor: WASH }
+      },
+      {
+        content: rs(input.rows.reduce((s, r) => s + r.balance, 0)),
+        styles: { fontStyle: 'bold', fillColor: WASH }
+      }
+    ]],
+    theme: 'grid',
+    styles: { font: MONO, fontSize: 7.5, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
+    footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 62 },
+      2: { cellWidth: 30 },
+      3: { cellWidth: 13, halign: 'center' },
+      4: { halign: 'right' },
+      5: { halign: 'right' },
+      6: { halign: 'right', fontStyle: 'bold' }
+    }
+  });
+
+  const footerExtras = [
+    formatAddress(biz.address, biz.city, biz.state, biz.postal_code ? `${biz.postal_code}, India` : 'India'),
+    ...(bizPhone ? [`Contact: ${bizPhone}`] : []),
+  ];
+  stampFooter(doc, `${str(biz.business_name, 'Business')} - Party Payment Report`, '', { h: 290, margin: MARGIN, width: PAGE_W }, footerExtras);
   drawWatermark(doc, input.logoDataUrl, 210, 297);
   return doc;
 }

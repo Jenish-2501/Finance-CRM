@@ -32,5 +32,5 @@ jobs:
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: react-example-windows-x64
+          name: maruti-infotech-windows-x64
           path: release/*.exe

@@ -3,7 +3,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 // Node has no window; the store guards all bridge access, so a bare stub suffices.
 (globalThis as unknown as { window: unknown }).window = {};
 
-import { formatBoxPcs, convertQuantity } from '../../src/utils/calculations';
+import { formatBoxPcs, formatBoxPcsQty, boxPcsQuantityLines, convertQuantity } from '../../src/utils/calculations';
 
 let api: Awaited<ReturnType<typeof loadStore>>;
 async function loadStore() {
@@ -28,7 +28,7 @@ beforeAll(async () => {
     {
       product_name: 'Box Test Widget',
       gujarati_name: null,
-      sku: 'BOX-TEST-1',
+      hsn_code: 'BOX-TEST-1',
       description: 'Box packing test product',
       primary_unit_id: 'uom-pcs',
       is_active: true
@@ -68,6 +68,40 @@ describe('formatBoxPcs — "N BOX + M PCS" display split', () => {
   it('returns nothing for invalid factors', () => {
     expect(formatBoxPcs(10, 1)).toBe('');
     expect(formatBoxPcs(NaN, 10)).toBe('');
+  });
+});
+
+describe('boxPcsQuantityLines — stacked "50 BOX" / "3 PCS" Qty cell', () => {
+  const box = { pcsPerBox: 10, boxUnitCode: 'BOX', pcsUnitCode: 'PCS' };
+
+  it('splits a fractional box quantity into boxes and loose pieces', () => {
+    expect(boxPcsQuantityLines(50.3, box)).toEqual([
+      { qty: 50, unit: 'BOX' },
+      { qty: 3, unit: 'PCS' }
+    ]);
+  });
+  it('keeps whole boxes on the normal single line', () => {
+    expect(boxPcsQuantityLines(50, box)).toBeNull();
+    // Float noise on an exact box count must not invent a loose line.
+    expect(boxPcsQuantityLines(50.00000000000001, box)).toBeNull();
+  });
+  it('shows only pieces below one box', () => {
+    expect(boxPcsQuantityLines(0.3, box)).toEqual([{ qty: 3, unit: 'PCS' }]);
+  });
+  it('keeps the sign on returns and negative brought-forward quantities', () => {
+    expect(boxPcsQuantityLines(-2.5, box)).toEqual([
+      { qty: -2, unit: 'BOX' },
+      { qty: -5, unit: 'PCS' }
+    ]);
+  });
+  it('returns null without a box mapping or for zero', () => {
+    expect(boxPcsQuantityLines(50.3, null)).toBeNull();
+    expect(boxPcsQuantityLines(0, box)).toBeNull();
+  });
+  it('renders the PDF cell string with the second line inside the cell', () => {
+    expect(formatBoxPcsQty(50.3, 'BOX', box)).toBe('50 BOX\n3 PCS');
+    expect(formatBoxPcsQty(50, 'BOX', box)).toBe('50 BOX');
+    expect(formatBoxPcsQty(50.3, 'BOX', null)).toBe('50.3 BOX');
   });
 });
 
@@ -111,7 +145,7 @@ describe('box packing — pricing anchor and derivation', () => {
       {
         product_name: 'KG Ignore Box',
         gujarati_name: null,
-        sku: 'BOX-TEST-2',
+        hsn_code: 'BOX-TEST-2',
         description: 'BOX factor must be dropped for KG primary',
         primary_unit_id: 'uom-kg',
         is_active: true
@@ -176,8 +210,14 @@ describe('box packing — mixed-unit invoice grouping (5 BOX + 5 PCS = 550)', ()
     expect(pcsLine).toMatchObject({ quantity: 5, unit_price: 10 });
     expect(pcsLine?.uom_snapshot).toBe('PCS');
     expect(inv.subtotal).toBe(550);
-    // Default 5% GST on ₹550 → ₹577.50.
-    expect(inv.grand_total).toBe(577.5);
+    // Inclusive mode (the business default): GST is extracted out of the
+    // entered prices. The grand total is the component sum
+    // (523.81 taxable + 13.09 CGST + 13.09 SGST) — one paisa under the
+    // ₹550 the customer nominally owes, which is inherent to paise-rounded
+    // inclusive invoices.
+    expect(inv.grand_total).toBe(549.99);
+    // Back-computed taxable: 500÷1.05 + 50÷1.05, paise-rounded per line.
+    expect(inv.taxable_amount).toBe(523.81);
   });
 
   it('rejects billing a BOX line when no BOX price exists', () => {
@@ -185,7 +225,7 @@ describe('box packing — mixed-unit invoice grouping (5 BOX + 5 PCS = 550)', ()
       {
         product_name: 'Box No Price',
         gujarati_name: null,
-        sku: 'BOX-NOPRICE',
+        hsn_code: 'BOX-NOPRICE',
         description: 'BOX price missing',
         primary_unit_id: 'uom-pcs',
         is_active: true

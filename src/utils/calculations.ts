@@ -6,7 +6,8 @@
 import {
   ProductUnit,
   UnitOfMeasure,
-  InvoicePayment
+  InvoicePayment,
+  GstPriceMode
 } from '../types/database';
 
 /**
@@ -173,10 +174,44 @@ export function calculateLineItemFinancials(
   gstRate = 5,
   extraCharges = 0,
   businessStateCode = '24',
-  customerStateCode = '24'
+  customerStateCode = '24',
+  /** v22: how `unitPrice` relates to GST. 'inclusive' (default everywhere in
+      the app): the entered price IS the final customer-facing amount, so the
+      taxable value is extracted from it — gross ÷ (1 + rate/100) — and the
+      line total stays the money the customer pays. 'exclusive': GST is added
+      on top of the price. */
+  priceMode: GstPriceMode = 'exclusive'
 ) {
   const lineSubtotal = roundCurrency(quantity * unitPrice);
   const roundedDiscount = roundCurrency(discount);
+
+  if (priceMode === 'inclusive' && gstRate > 0) {
+    // The discount is also inclusive-typed (it comes off the price the
+    // customer pays), so it is removed from the gross BEFORE the GST is
+    // extracted. Every tax component flows through the same calculateTax as
+    // exclusive mode — only the direction of the price↔tax relationship
+    // flips. The line total deliberately stays the gross (+ extras): the
+    // customer pays exactly the entered price; taxable + CGST + SGST may
+    // differ from it by a paisa of rounding, which is inherent to
+    // paise-rounded inclusive invoices.
+    const gross = Math.max(0, roundCurrency(lineSubtotal - roundedDiscount));
+    const taxableAmount = roundCurrency(gross / (1 + gstRate / 100));
+    const tax = calculateTax(taxableAmount, gstRate, businessStateCode, customerStateCode);
+    return {
+      quantity,
+      unitPrice,
+      discount: roundedDiscount,
+      lineSubtotal,
+      taxableAmount,
+      gstRate,
+      cgst: tax.cgst,
+      sgst: tax.sgst,
+      igst: tax.igst,
+      extraCharges: roundCurrency(extraCharges),
+      lineTotal: roundCurrency(gross + roundCurrency(extraCharges))
+    };
+  }
+
   const taxableAmount = Math.max(0, roundCurrency(lineSubtotal - roundedDiscount));
   const tax = calculateTax(taxableAmount, gstRate, businessStateCode, customerStateCode);
   const lineTotal = roundCurrency(
@@ -361,6 +396,34 @@ export function kolkataCalendarDay(instant: string | Date): string {
 }
 
 /**
+ * Challan-print date 'dd-mm-yyyy' for an instant, read in Asia/Kolkata — the
+ * SAME calendar `kolkataCalendarDay` uses, reshaped the way the printed
+ * booklet writes dates.
+ */
+export function formatChallanDateDMY(instant: string | Date): string {
+  const [y, m, d] = kolkataCalendarDay(instant).split('-');
+  return `${d}-${m}-${y}`;
+}
+
+/**
+ * Challan-print time 'hh:mm AM/PM' for an instant, read on the Kolkata clock
+ * so the printed slip agrees with `formatChallanDateDMY`'s timezone. ICU can
+ * emit a narrow no-break space before AM/PM — normalised to a plain space so
+ * the PDF stays plain-ASCII.
+ */
+export function formatChallanTimeHM(instant: string | Date): string {
+  const d = typeof instant === 'string' ? new Date(instant) : instant;
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+  })
+    .format(d)
+    .replace(/[\u00A0\u202F]/g, ' ');
+}
+
+/**
  * PCS-first display quantity for a piece-mapped product.
  * Ledger math always stays in primary units — this is display only: converts a
  * primary-unit total into its PCS equivalent, or null when unmapped (caller
@@ -405,6 +468,59 @@ export function formatBoxPcs(pcsQty: number, pcsPerBox: number): string {
   return sign + parts.join(' + ');
 }
 
+/** Box/piece units of a box-packed product, for display splits. */
+export interface BoxPcsDisplay {
+  pcsPerBox: number;
+  boxUnitCode: string;
+  pcsUnitCode: string;
+}
+
+/** One display line of a split quantity ("50" + "BOX"). */
+export interface QuantityBreakdownLine {
+  qty: number;
+  unit: string;
+}
+
+/**
+ * Two-line split for a quantity billed in the BOX unit: 50.15 BOX (a period's
+ * 50 boxes + 3 loose pieces) becomes "50 BOX" and "3 PCS" so nobody reads it
+ * as a fraction of a box. DISPLAY ONLY — the stored quantity and every rupee
+ * figure stay in the box unit. Returns null when there is nothing to split
+ * (whole boxes only, zero, or no box mapping) so callers keep "50 BOX".
+ */
+export function boxPcsQuantityLines(
+  qty: number,
+  box: BoxPcsDisplay | null | undefined
+): QuantityBreakdownLine[] | null {
+  if (!box) return null;
+  const { pcsPerBox, boxUnitCode, pcsUnitCode } = box;
+  if (!Number.isFinite(qty) || qty === 0 || !Number.isFinite(pcsPerBox) || pcsPerBox < 2) return null;
+  const sign = qty < 0 ? -1 : 1;
+  const totalPcs = roundCurrency(Math.abs(qty) * pcsPerBox);
+  let boxes = Math.floor(totalPcs / pcsPerBox);
+  let loose = roundCurrency(totalPcs - boxes * pcsPerBox);
+  // Float guard: a tiny excess must not turn 50 whole boxes into "49 + 20".
+  if (loose >= pcsPerBox) {
+    boxes += 1;
+    loose = 0;
+  }
+  if (loose === 0) return null;
+  const lines: QuantityBreakdownLine[] = [];
+  if (boxes > 0) lines.push({ qty: sign * boxes, unit: boxUnitCode });
+  lines.push({ qty: sign * loose, unit: pcsUnitCode });
+  return lines;
+}
+
+/**
+ * Single-string form of {@link boxPcsQuantityLines} for PDF cells (autoTable
+ * prints "\n" as a second line inside the same cell).
+ */
+export function formatBoxPcsQty(qty: number, unit: string, box?: BoxPcsDisplay | null): string {
+  const lines = boxPcsQuantityLines(qty, box);
+  if (!lines) return `${qty} ${unit}`;
+  return lines.map((l) => `${l.qty} ${l.unit}`).join('\n');
+}
+
 /**
  * Next free plain document number ("1", "2", … — no prefix, no FY link).
  * Only all-digit numbers participate in the scan (legacy codes like "CH-501"
@@ -431,6 +547,28 @@ export function suggestNextPlainNumber(
     candidate += 1;
   }
   return '';
+}
+
+/**
+ * Bulk-receipt allocation: spread ONE received amount across SEVERAL of a
+ * customer's bills, oldest-first (the caller supplies the settlement order).
+ * Earliest bills close fully; the last bill the money reaches takes the
+ * remainder — possibly a partial payment. Never overpays a bill.
+ */
+export function allocateBulkAmount(
+  orderedBills: Array<{ id: string; outstanding: number }>,
+  amount: number
+): Array<{ id: string; amount: number; fullySettled: boolean }> {
+  const out: Array<{ id: string; amount: number; fullySettled: boolean }> = [];
+  let remaining = roundCurrency(amount);
+  for (const bill of orderedBills) {
+    if (remaining <= 0) break;
+    const target = roundCurrency(bill.outstanding);
+    const take = roundCurrency(Math.min(remaining, target));
+    remaining = roundCurrency(remaining - take);
+    out.push({ id: bill.id, amount: take, fullySettled: take === target });
+  }
+  return out;
 }
 
 /**

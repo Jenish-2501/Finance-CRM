@@ -168,7 +168,7 @@ const VALID_SETTINGS = {
   Repositories.products.upsert({
     id: 'prod-m2',
     product_name: 'M2 Widget',
-    sku: 'M2W-1',
+    hsn_code: 'M2W-1',
     description: 'test product',
     image: null,
     primary_unit_id: cartonId,

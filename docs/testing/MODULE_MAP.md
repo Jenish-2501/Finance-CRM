@@ -30,6 +30,20 @@ Public functions:
 - businessService: `getBusinessSettings / updateBusinessSettings / listUoms / createUom / setUomActive`
   (envelope `{ok, error}` results; GSTIN/PAN/state-code regexes, slab allow-list)
 Inputs/outputs: (taxable ₹, slab %, 2-char state codes) → (cgst, sgst, igst, totalTax, isInterState).
+Business profile extras: `order_number` (v21, migration 0021) — an optional SECOND phone printed
+beside/below `Ph.No` on every document: challan header row `Ph.No : x | Order No. : y` (fit-to-width
+shrink), invoice/ledger/movement-ledger meta line `Order No: y`; new invoices snapshot it into
+`business_snapshot.order_number` and old snapshots fall back to live settings
+(`businessOrderNumber` on `InvoicePdfInput`).
+`gst_price_mode` (v22, migration 0022) — `'inclusive' | 'exclusive'`, DB default `'inclusive'`:
+how the prices entered for products/customers relate to the GST rate. Inclusive (default) = the
+entered price IS the final customer-facing amount and the taxable value is extracted from it
+(price ÷ (1 + rate/100)); exclusive = GST added on top. Writable via `updateBusinessSettings`
+(unknown values → `INVALID_GST_PRICE_MODE`); new invoices snapshot it into
+`business_snapshot.gst_price_mode`. Tests in `tests/tax-mode/`.
+`default_hsn_code` (v24, migration 0024) — the business-level HSN tariff code, set once in
+Settings → Business; new products prefill it (still editable per product, M10) and billing
+freezes it into `invoice_items.hsn_snapshot`.
 Dependencies: M01. Depended on by: M03, M07, M11.
 
 ### M03 invoice-calc — CRITICAL
@@ -42,26 +56,61 @@ preview modal and table actions),
 finalizeInvoice, cancelInvoice),
 `src/views/BillingView.tsx`, `src/views/InvoicesView.tsx`, `src/components/invoice/InvoicePrintView.tsx`
 Public functions:
-- `calculateLineItemFinancials(qty, price, discount, rate, extra, bizState, custState)` — per-line rounding
+- `calculateLineItemFinancials(qty, price, discount, rate, extra, bizState, custState, priceMode?)` —
+  per-line rounding. `priceMode` (v22) defaults to `'exclusive'` for legacy callers; `'inclusive'`
+  (the shipped business default) treats the price as the FINAL customer-facing amount: the discount
+  comes off the gross first, the taxable value is back-computed (gross ÷ (1 + rate/100)), tax flows
+  through the same `calculateTax`, and the line total stays the gross (+ extras) — the customer pays
+  exactly the entered price (±1 paisa of component rounding is inherent). The invoice grand total is
+  the component sum (`calculateInvoiceTotals`), so a multi-line inclusive bill can land a paisa off
+  the Σ of entered prices.
 - `calculateInvoiceTotals(items, otherCharges?) → InvoiceTotals` — running-round accumulation
 - `previewPeriodNetting(input) → PeriodNetting` — per-product delivered/returned/brought-forward/net
   over a from/to window; billing unit = KG (piece-mapped), BOX/PCS anchor (box products, unit of the
-  first delivery challan), else primary; `billQty = max(0, net)`
+  first delivery challan), else primary; `billQty = max(0, net)`; BOX-billed lines also carry
+  `boxPcs {pcsPerBox, boxUnitCode, pcsUnitCode}` so screens split 50.15 BOX into "50 BOX" + "3 PCS"
+  for display (`boxPcsQuantityLines`) without touching the quantity or money math
 - store: create (snapshot customer/business/bank JSON + per-FY plain invoice_number + allocations),
   finalize DRAFT→FINALIZED, cancel (blocked if active payments exist)
 - `createInvoiceFromPeriod({customerId, periodStart, periodEnd, ...})` — nets the window's challans
   (plus unattached pre-period leftovers as brought-forward), refuses when nothing is billable or a
   price is missing, and links BOTH delivery and return movements via `invoice_allocations` (positive
   magnitudes; the movement type carries the sign semantics) so the per-invoice ledger is reproducible.
+Cash memos (v23, migration 0023 — the client's cash-sale rule): `createInvoice({documentType:
+'CASH_MEMO'})` bills a CASH sale — zero GST (items at rate 0) — numbered `CM-<n>` from its OWN
+per-FY counter row in `invoice_series` (fy key `CM-<fy>`, `ensureCashMemoSeries`, restarts at 1
+each April just like the GST series), so a cash sale NEVER consumes a tax invoice number and the
+GST series stays gapless. Lifecycle is IDENTICAL to a GST invoice: created in the caller's chosen
+status (FINALIZED or DRAFT — never forced), the payment is collected afterwards from the Payments
+tab (in cash), so an unsettled memo shows a real outstanding. Excluded from GSTR-1
+(`buildGstr1Model` filters `document_type !== 'CASH_MEMO'`; the CSV prints an informational
+"CASH MEMOS - NOT PART OF GSTR-1" footer when any exist), included in the party report as
+billed + paid (balance-neutral once collected), printed as CASH MEMO with NO GST and NO bank
+details anywhere: no business/customer GSTIN or PAN, no Place of Supply, no GST% column, no tax
+rows ("Taxable Amount:" relabelled "Subtotal:", "Invoice No:" → "Memo No:", footer stamp
+"Maruti Infotech - Cash Memo"), no bank-remittance block (`CashMemo-<n>.pdf`). Its challan
+ledger rides with the same rule (business GSTIN/PAN header dropped, customer GSTIN dropped
+from the meta line, "Taxable Value" → "Amount", "Taxable Amount:" → "Subtotal:", footer
+"Maruti Infotech - Cash Memo Ledger" / combined "+ Cash Memo"; a GST invoice's ledger KEEPS
+its GSTIN lines). BillingView
+"Cash Sale" toggle switches mode + shows the next CM number; SettingsView hides CM counters from
+the GST series list. Locked by `tests/cash-memo/cashMemo.test.tsx`.
 Challan-based net billing (the client model): returns are recorded in QUANTITY only (no rate, no
 rupee credit); the invoice bills the NET of delivery − return challans (500 out − 200 back → 300
 billed). One challan shapes ONE invoice (attached movements are excluded from later netting and
 reported in `excluded`); returns beyond the available deliveries stay UNATTACHED and carry forward
 implicitly (negative brought-forward nets against a later period's deliveries — the arithmetic
 closes across periods). Zero-net products stay off the invoice. The Billing view is a period wizard:
-customer + from/to + invoice date + finalize toggle, live challan table and per-product net summary.
+customer + from/to + invoice date + finalize toggle, live challan table and per-product net summary
+whose quantity cells split mixed box quantities for display ("50 BOX" on one line, "3 PCS" on the next
+— `boxPcsQuantityLines`) while storing/billing 50.15 BOX at the BOX rate.
 The Invoices table's action menu offers View / Download Ledger·Invoice·Both / Print Ledger·Invoice·Both
-/ Collect; "Both" is ONE merged PDF (ledger pages first, invoice appended via `reuseDoc`).
+/ Collect; "Both" is ONE merged PDF (ledger pages first, invoice appended via `reuseDoc`). Every row
+carries an expand chevron (v21): the expanded band lists the invoice's FULL challan trail — the same
+`buildInvoiceLedgerModel` rows the ledger PDF prints, grouped per challan (merged Date / Challan /
+Type cells via rowSpan), returns signed `−` with their KG weight, plus a per-product
+Delivered/Returned/Net strip tying the trail to the billed quantity. Tests in
+`tests/invoices-expand/`.
 Numbering (v7): `invoice_series` counters (UNIQUE fy), `invoices.fy` anchors every number, plain
 sequences restart at `invoice_start_number` (default 1, no prefix/padding); `createInvoice` accepts
 backdated `invoiceDate` (past only) and files by that date's FY with collision skip; Billing has a
@@ -87,10 +136,24 @@ do not exist — the task brief's double-entry scenarios are NOT APPLICABLE, fla
 Dependencies: M01, M03. Depended on by: M07.
 
 ### M05 payments — CRITICAL
-Files: `src/store/accountingStore.ts` (createInvoicePayment, cancelInvoicePayment),
-`src/views/PaymentsView.tsx`
+Files: `src/store/accountingStore.ts` (createInvoicePayment, createBulkInvoicePayment,
+cancelInvoicePayment), `src/views/PaymentsView.tsx`
 Public functions:
 - create: amount>0, invoice must be FINALIZED, amount ≤ outstanding (overpayment rejected), ACTIVE status
+- bulk create: ONE receipt amount across SEVERAL of the same customer's FINALIZED unsettled bills —
+  `allocateBulkAmount` (pure helper, `src/utils/calculations.ts`) spreads it oldest-first (date, then
+  numeric number): earliest selected bills close fully, the last bill the money reaches takes the
+  remainder (possibly partial); every touched invoice gets its OWN InvoicePayment row sharing one
+  reference_number (per-invoice books — outstanding, challan-ledger summary, reports — stay untouched
+  while the money arrived as a single milestone); rejects amount > selection total and stale
+  selections (foreign customer / non-FINALIZED / already-settled bill) writing nothing.
+  UI (v21): bulk is the ONLY payment path — the single-invoice "Record Payment" modal is removed;
+  the Payments header's primary "Bulk Collect" button opens the bulk modal, and the Invoices →
+  Collect shortcut mounts this view with `initialInvoiceId`, which opens the same modal with that
+  bill's customer preselected, the bill pre-ticked and the amount = its outstanding. `createInvoicePayment`
+  (single-invoice store action, with return-credit consumption) stays for legacy data and tests —
+  no UI reaches it since v21, so return credit has no spending path in the UI (returns have been
+  quantity-only since period billing anyway). Tests in `tests/payments-bulk/`.
 - cancel: ACTIVE→CANCELLED with reason appended to notes (no hard delete)
 Methods: CASH/BANK_TRANSFER/UPI/CHEQUE/OTHER. No refunds/credit-notes/advance payments (gap G2).
 Dependencies: M01, M03, M04. Depended on by: M07.
@@ -135,18 +198,50 @@ No FIFO/average valuation — quantities only, no cost tracking (gap G3).
 Dependencies: M01, M09, M10. Depended on by: M03, M07.
 
 ### M07 reports — CRITICAL
-Files: `src/views/ReportsView.tsx` (sales/receivables/payments/GST/inventory/consignments + CSV export;
-its movement-ledger PDF uses `buildMovementLedgerPdf`),
+Files: `src/views/ReportsView.tsx` (TWO tabs only, per user call: Party Payments + GST; the party sheet
+uses `buildPartyPaymentReportPdf`),
 `src/views/DashboardView.tsx` (KPI aggregation) — the standalone CustomerLedgerView and
 CustomerCreditView were removed (per-invoice challan ledger + Payments apply-credit absorb their jobs)
-Behavior: re-aggregates from store in each view (third implementation of sales/outstanding sums alongside
-store selectors and Dashboard — see risk R6). CSV via `files:saveCSV` in Electron, anchor-download in browser.
-No P&L / balance-sheet / cash-flow / aging / trial-balance (gap G1).
+Behavior: re-aggregates from store in the view. The sales register, receivables summary (+ CSV), inventory
+valuation, consignments and the movement-ledger tab were REMOVED at user request — risk R6 (same metric
+computed in 3 places) dies with the sales/outstanding duplicates; `buildMovementLedgerPdf` stays in
+pdfDocuments.ts but is currently unused. No P&L / balance-sheet / cash-flow / aging / trial-balance (gap G1).
+Party Payments tab: `src/utils/partyPayments.ts` (`buildPartyPaymentRows`) is the SINGLE source for the
+screen table and the one-PDF party payment report — FINALIZED bills only, inactive customers excluded,
+zero-bill parties kept with 0s, sorted by name A→Z. Optional From/To date range (inclusive both ends,
+`inRange` compares ISO day strings; empty = all time):
+- ALL-TIME: ACTIVE payments clamped per bill (`Math.min(paid, grand_total)` so an overpaid bill can't
+  cancel another bill's balance); balance = true outstanding.
+- RANGED: bills count by `invoice_date` in range, collections by `payment_date` in range (a payment on an
+  older bill still counts as collected); balance = period billed − collected, may be negative.
+PDF (`buildPartyPaymentReportPdf` in pdfDocuments.ts) = every active party in ONE A4 sheet: #, Party Name,
+Mobile, Bills, Total Billed, Total Paid, Balance + TOTAL foot row + `Period:` meta line when ranged;
+filename `Party-Payment-Report-<from>-to-<to>.pdf` ranged, `Party-Payment-Report-YYYY-MM-DD.pdf` all-time.
+GST tab: From/To range filters FINALIZED invoices by `invoice_date` (cash memos excluded from every
+GSTR-1 number; shown as a separate info count when present), then `src/utils/gstr1.ts`
+(`buildGstr1Model`) lays out GSTR-1 portal-entry rows: B2B (registered snapshot GSTIN) = ONE row per invoice
+PER RATE PER HSN in the portal's Table-4 column order (GSTIN, Receiver Name, Invoice Number/Date dd-mm-yyyy/Value,
+Place of Supply '24-Gujarat', Reverse Charge 'N', Invoice Type 'Regular', HSN, Rate, Taxable Value, Cess +
+trailing Cgst/Sgst/Igst cross-check columns); B2C (blank GSTIN) = rate-wise summary per place of supply
+(Table 7); plus an HSN-wise summary (Table 12) = HSN × rate × UQC with quantity, taxable value and tax,
+covering B2B and B2C invoices alike. `buildGstr1Csv` emits every field quoted, CRLF-joined,
+`GSTR1-Entry-<from>-to-<to>.csv` (`-All-Time` when empty), the HSN column inside the B2B block and the
+Table-12 block after B2C; GST KPI cards + tax-liability note come from the same model's invoice-level totals.
+In-app detail tables (ReportsView GST tab, below the KPIs): the SAME model renders as three TableShells —
+B2B Table-4 grid (all CSV columns incl. HSN and static 'N'/'Regular' portal values, totals row, `gstNoRows`
+empty state), B2C Table-7 summary (POS/Rate/Taxable/Cess/Cgst/Sgst/Igst + totals) and the HSN Table-12
+summary (HSN/Description/UQC/Qty/Rate/Taxable/Igst/Cgst/Sgst/Cess + totals) — so the client
+reads the return without opening the CSV; ranged suffix on all card headers.
+Locked by `tests/party-report/partyPaymentReport.test.ts` (model + pure edges + ranged semantics + PDF runs)
+and `tests/gstr1/gstr1Export.test.ts` (per-rate+HSN split, B2C collapse, HSN summary across B2B/B2C, range
+filter, CSV column order); the in-app tables are locked by `tests/reports/gstr1View.test.tsx` (jsdom:
+Table 4/7/12 render with the CSV's fields, cash memo + draft rows excluded, info note counts the memo).
 Dependencies: M01–M06, M16 (file export). Depended on by: M08 (shared totals).
 
 ### M08 pdf-export — CRITICAL (numbers must match screen/DB exactly)
 Files: `src/utils/pdfDocuments.ts` (buildInvoicePdf, buildInvoiceLedgerPdf, buildInvoiceWithLedgerPdf,
-buildChallanPdf, buildMovementLedgerPdf, docToBase64, input interfaces),
+buildChallanPdf, buildChallanBookletPdf, buildMovementLedgerPdf, buildPartyPaymentReportPdf,
+docToBase64, input interfaces),
 `src/utils/invoiceDocs.ts` (buildInvoiceModeDoc — shared assembly for every exit path),
 `src/components/common/PdfPreview.tsx`, print views (`InvoicePrintView`, `DeliveryChallanPrintView`)
 PDF parity: the print views build ONE memoized jsPDF document; the on-screen preview embeds it via
@@ -155,7 +250,9 @@ PDF parity: the print views build ONE memoized jsPDF document; the on-screen pre
 printer or with the OS dialog). Browser fallback: `window.print()`. No HTML document replica remains.
 Inputs: invoice+items+payments+allocations / challan movement → jsPDF document → base64 → `files:savePDFBytes`.
 Invoice document modes (period billing): `buildInvoiceModeDoc(invoice, items, payments, allocations,
-mode, state)` — 'invoice' = the tax invoice (allocation annex), 'ledger' = the CHALLAN LEDGER
+mode, state)` — 'invoice' = the tax invoice / cash memo (BILLED TO cell only — the old
+"Inventory Allocation Audit Link" annex column was removed from the paper for BOTH document
+types; `invoiceAllocChallanLines` deleted, the challan ledger is the audit surface), 'ledger' = the CHALLAN LEDGER
 (per-invoice justification sheet: `buildInvoiceLedgerModel` rebuilds every delivery/return challan
 that shaped the net from `invoice_allocations` — brought-forward rows flagged, per-line
 delivered/returned/net summary tied to the money), 'both' = ONE merged document
@@ -165,18 +262,54 @@ Ledger·Invoice·Both actions and the preview modal all emit the same bytes.
 Ledger reading rules (mirror the Billing screen's challan table): rows of the SAME challan share one
 merged Date / Challan No. / Type cell (autoTable rowSpan — sibling rows provide only product, qty,
 unit, weight), and RETURN rows lead every number with `-` (qty in the movement unit, its KG
-equivalent likewise) so the paper itself shows what came back.
+equivalent likewise) so the paper itself shows what came back. Piece-mapped rows print their
+conversion on the paper: a second line under the product name — `1 Pcs = 500 g` (`gramsPerPiece`
+on `InvoiceLedgerRow` and the line summary) — so the Qty (pieces) and Weight (KG) columns read as
+one statement; the net-billed summary rows carry the same note. The TAX INVOICE's own item lines
+carry the same note: `buildInvoiceModeDoc` attaches `gramsPerPiece` to lines billed in a
+piece-mapped product's PCS or KG unit and `withPcsNote` (module helper, shared with the ledger)
+prints it under the product name (`tests/invoice/invoicePcsNote.test.tsx`). The invoice's item
+table prints an HSN column per line (v24 — the old SKU column; the value is the item's
+`hsn_snapshot`, falling back to the product's current HSN for pre-v24 bills). Box-packed lines
+billed in BOX print the quantity as two lines inside the same Qty cell — "50 BOX" then "3 PCS"
+(`boxPcsQuantityLines`/`formatBoxPcsQty` in calculations.ts; `buildInvoiceModeDoc` attaches
+`boxPcs` to BOX-unit lines) — instead of the fractional "50.15 BOX"; the stored quantity, unit price
+and every rupee figure stay in BOX (`tests/invoice/invoiceBoxQty.test.tsx`). The ledger draws from the
+same model: its "Net Quantity Billed" Delivered/Returned/Net cells and the challan Qty column split the
+same way (`InvoiceLedgerLineSummary.boxPcs` / `InvoiceLedgerRow.boxPcs`, fed by `getBoxMapping`), so a
+fractional "50.15 BOX" never appears on paper.
+Outstanding summary section (collection aid): the ledger closes with "OUTSTANDING SUMMARY (PREVIOUS
+MONTHS + THIS BILL)" — month-wise `Month | Bills | Yet To Settle` rows for the customer's FINALIZED,
+unsettled bills dated in months BEFORE the invoice's own month (newest first), then one BOLD row for
+the anchor month itself — `MM/YYYY (This Bill)` when it is the only unsettled bill of that month,
+`MM/YYYY (This Month)` when siblings share it (this invoice included) — and two foot rows:
+`Total - Previous Months` (only when older months are pending) and always `Total Pending Till Now`
+= previous total + current month, the single number a collector needs. Anchored to invoice_date
+(reprints never drift with the wall clock); the section always prints (even a first-of-history bill
+states its own total). Same math as `getInvoiceOutstanding` (`calculateInvoiceOutstanding`); the
+whole-customer slices are passed by `buildInvoiceModeDoc`.
 Challan is a Gujarati booklet replica on A6 (static labels/notice/signature captions drawn as
 canvas-rasterised images via `gujaratiInlineImage` — values stay Latin text): header = title left /
 Gujarati business name (`business_settings.gujarati_name`, v19) centre / `Ph.No :` phone right
-(title and phone share font, size 8, bold and baseline); info box (નામ + સરનામું address | ચલન નં./તારીખ)
+(title and phone share font, size 8, bold and baseline; `order_number` (v21) joins the same row as
+`Ph.No : x | Order No. : y`, fit-to-width shrink); info box (નામ name + મોબાઈલ mobile +
+સરનામું address — mobile between name and address, v21 — | ચલન નં. / તારીખ dd-mm-yyyy with the
+clock time on the SAME line after a `|` (`15-01-2026 | 07:30 PM`; fit-to-width shrink, floor 6.5pt;
+`formatChallanDateDMY`/`formatChallanTimeHM`, Kolkata clock))
 sits flush under the header with the grid directly beneath; fixed-height 10-row grid per page
 (# | Prod Name | Box | Pcs | Weight (KG) — a line counts in exactly one column: BOX-dispatched
-goods fill Box and blank Pcs/Weight, piece-mapped products print gramsPerPiece × qty in KG, else
+goods fill Box and blank Pcs/Weight, piece-mapped products print gramsPerPiece × qty in KG with the
+per-piece conversion as a small second line under the name (`1 Pcs = 500 g`, `gramsPerPc` on the
+item row — the slip shows both the transferred piece count and how it becomes KG), else
 `-`), blank ruled filler rows keep the footer position stable; કુલ totals row (per-column Σ);
 bulleted fixed Gujarati notice printed at one uniform glyph size; centred low-opacity logo
 watermark on every page; two signature lines pinned to the page bottom (far left / far right,
-line after the label). Layout locked by `tests/challan-pdf/` (jsdom: Gujarati images absent —
+line after the label). Printing uses `buildChallanBookletPdf`: an A5 LANDSCAPE sheet
+(210×148) carrying TWO full challan copies side by side — shared page-wise drawer
+`drawChallanCopyPage` (x0=0 customer copy left, x0=105 office copy right; both paginate in
+lockstep, 10 rows/page), dashed cut line at x=105, footers labelled CUSTOMER COPY / OFFICE COPY,
+per-column watermarks (`drawWatermark` x0). `buildChallanPdf` remains the single-copy A6 (105×148)
+document (same drawer, x0=0). Layout locked by `tests/challan-pdf/` (jsdom: Gujarati images absent —
 tests assert Latin values only).
 All invoice/ledger PDFs are ASCII-only ("Rs. " for the rupee sign; the "≈" glyph is banned — it
 rendered as garbage in the WinAnsi core fonts, see `tests/invoice/invoicePcsRef.test.tsx`).
@@ -208,12 +341,23 @@ The BOX price is the single pricing anchor — PCS price NEVER stores, it derive
 intake for box products is box-only with a "= N PCS" preview; billing/challan lines toggle BOX/PCS
 per line (mixed invoices produce one line per product+unit). History is safe: movements store the
 entry unit and convert at read time; factor editing is deferred to a future admin feature.
+HSN replaces the SKU (v24, migration 0024): `products.sku` and `invoice_items.sku_snapshot` are
+dropped — nullable `products.hsn_code` and `invoice_items.hsn_snapshot` (frozen at billing;
+pre-v24 items fall back to the product's current HSN on the papers) take over. The create form no
+longer asks for a code: HSN prefills from the business default (`business_settings.default_hsn_code`,
+M02) when the modal opens and stays editable there; `createProduct` semantics — omitted `hsn_code`
+→ business default, an explicit value (blank → null) wins. The product detail modal edits HSN per
+product (same editor pattern as the Gujarati name); the products list + search, Company Inventory,
+Customer Pricing, Billing line chips, Customers view and every printed paper show HSN. Dev-stage
+backfill gave existing products a dummy HSN ('7318' fasteners; per-product overrides in seed data).
+Locked by `tests/products/hsn.test.ts`.
 Dependencies: M01, M02 (slabs unaffected), M13, M14. Depended on by: M03, M06.
 
 ### M11 business-settings
 Files: `electron/database/schema/business.ts`, `electron/services/businessService.ts`,
 `electron/services/systemSeed.ts` (first-launch business+UOM seeding), `src/views/SettingsView.tsx`
-Behavior: single `biz-1` row (GSTIN, state_code, invoice_prefix/next_number, default_gst_rate);
+Behavior: single `biz-1` row (GSTIN, state_code, invoice_prefix/next_number, default_gst_rate,
+default_hsn_code v24);
 renderer+main both validate GSTIN/PAN/state-code/slabs; invoice numbering is renderer read-modify-write
 (see risk R8). Depended on by: M02, M03.
 
@@ -225,7 +369,10 @@ Behavior: device lock, not accounts; canonical `passcode:*` + legacy `auth:*` ch
 Dependencies: M13, M14.
 
 ### M13 database-core — CRITICAL (money representation + atomicity live here)
-Files: `electron/database/client.ts` (WAL, foreign_keys=ON, dev/prod file split, legacy adoption),
+Files: `electron/database/client.ts` (WAL, foreign_keys=ON, dev/prod file split, legacy adoption —
+mode-aware since the v23 rename incident: a DEV launch adopts only the legacy `dev.sqlite`, a
+PRODUCTION launch only `app.sqlite`/`application.db`, so adopting one mode's file can no longer
+block the other),
 `electron/database/index.ts` (initDatabase, health, integrity_check), `electron/database/migrate.ts` +
 `migrations/0001–0005`, `electron/database/schema/*`, `electron/services/transactionService.ts`
 (saveDiffTransaction single-SQLite-transaction, loadFullState), `electron/services/systemSeed.ts`
@@ -263,6 +410,16 @@ tests in `tests/app-settings/`) driving `maintenance:exportBackup` — VACUUM sn
 save location for periodic full (data + structure) backups — and `maintenance:restoreBackup`
 (`electron/services/backupService.ts` validate + checkpoint/close/replace/reopen with safety copy
 and rollback; `electron/database/__tests__/restore.test.ts`, `npm run test:restore`).
+Reset-to-blank (same module): Settings → "Reset All Data" (`AppSettingsView.tsx`) collects the OWNER
+passcode (counter role refused) + a confirm checkbox and calls `maintenance:wipeAllData`; the handler
+verifies the passcode in the main process, then `wipeAllData(userDataDir, downloadsDir)` takes a
+VACUUM backup, copies it to Downloads as `maruti-backup-before-reset-YYYY-MM-DD-HHmm.sqlite`, deletes
+every business table row inside one FK-off transaction (keeping `auth_settings` and `_migrations`),
+and re-seeds the boot defaults (business_settings + 4 standard UOMs) via `ensureSystemDefaults()`.
+The passcode survives, so the same credential unlocks the blank app; nothing is deleted unless the
+backup succeeded. Tests: `tests/app-settings/backup.test.tsx` (UI gating + error copy) and
+`electron/database/__tests__/wipe.test.ts` (`npm run test:wipe`: backup valid, tables empty,
+passcode + migrations intact, defaults re-seeded).
 Dependencies: M13, M14.
 
 ### M17 app-shell
@@ -321,7 +478,8 @@ because E2E needs the test-userData isolation from M17.)
   unit conversions like BOX↔PCS fractions); save→reload→recalculate round-trip must be proven.
 - R5: `numberToWordsINR` floors paise — printed words can disagree with printed figures (₹100.50 → "One Hundred").
 - R6: same metric computed in 3 places (store selectors vs DashboardView vs ReportsView) — drift risk;
-  cross-layer consistency tests required.
+  cross-layer consistency tests required. (Softened by the M07 trim: ReportsView now only sums GST
+  components; party billed/paid/balance flows through the single `buildPartyPaymentRows` model.)
 - R7: GST_SLABS duplicated in SettingsView + businessService (comment says "keep in sync" — no single source).
 - R8: invoice numbering is renderer read-modify-write (`invoice_next_number` + persistDiff) — rapid double-create
   can duplicate numbers; no atomic increment/unique index on `invoice_number`.
