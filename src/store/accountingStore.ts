@@ -14,6 +14,20 @@ function persistDiff(payload: Record<string, unknown[]>) {
   }
 }
 
+// Atomic upserts + explicit row removals in ONE SQLite transaction. Used by
+// edit/delete, where child rows (invoice items / allocations / payments) must
+// disappear before their parent, or reappear alongside an updated parent.
+function persistChanges(
+  upserts: Record<string, unknown[]> = {},
+  deletes: Array<{ table: string; id: string }> = []
+) {
+  try {
+    window.electronAPI?.store.applyChanges?.({ upserts, deletes })?.catch(() => {});
+  } catch {
+    // IPC unavailable - memory state remains the source of truth.
+  }
+}
+
 // Safe wrapper around localStorage to check and migrate old data to SQLite
 const electronStorage: StateStorage = {
   getItem: async (name: string): Promise<string | null> => {
@@ -359,6 +373,52 @@ interface AccountingState {
 
   finalizeInvoice: (invoiceId: string) => { success: boolean; error?: string };
   cancelInvoice: (invoiceId: string, reason: string) => { success: boolean; error?: string };
+
+  /** Edit an invoice. The document number and its FY NEVER change.
+      DRAFT: customer, date (same FY), lines, prices, other charges, notes.
+      FINALIZED: notes + other charges only, and only while no payment is active.
+      Line product/unit/quantity are locked once the invoice is linked to
+      challan allocations (the billed trail would otherwise drift from the
+      invoice rows). */
+  updateInvoice: (
+    invoiceId: string,
+    patch: {
+      customerId?: string;
+      invoiceDate?: string;
+      notes?: string;
+      otherCharges?: number;
+      items?: Array<{
+        productId: string;
+        unitId: string;
+        quantity: number;
+        unitPrice: number;
+        discount?: number;
+      }>;
+    }
+  ) => { success: boolean; error?: string };
+
+  /** Hard-delete an invoice and its child rows. The number is released back to
+      its series only when it was the LAST number issued (so the next invoice
+      reuses it); older numbers leave a gap and are never reused. */
+  deleteInvoice: (invoiceId: string) => { success: boolean; error?: string };
+
+  /** Edit a challan / return slip: date and per-line quantities only. The
+      document number is frozen. Lines cannot be added or removed. Refuses when
+      the document has been billed (any live invoice allocation) or, for a
+      return, when its credit has already been applied. */
+  updateChallan: (
+    documentId: string,
+    patch: {
+      documentDate?: string;
+      lines?: Array<{ movementId: string; quantity: number }>;
+    }
+  ) => { success: boolean; error?: string };
+
+  /** Hard-delete an unbilled challan: removes its customer movements, the
+      paired company stock movements and the header. Refuses when billed or
+      when a return's credit has been consumed. Reuses the number only when it
+      was the last document number issued. */
+  deleteChallan: (documentId: string) => { success: boolean; error?: string };
 
   /** Challan-based period billing (the client's net-quantity model): nets
       every delivery and return challan in the window (plus unattached
@@ -1943,6 +2003,339 @@ export const useAccountingStore = create<AccountingState>()(
         return { success: true, movementIds: createdIds, referenceId: returnRef };
       },
 
+      updateChallan: (documentId, patch) => {
+        const state = get();
+        const header = state.dispatchDocuments[documentId];
+        if (!header) {
+          return {
+            success: false,
+            error: 'Challan not found. Older challans without a document record cannot be edited.'
+          };
+        }
+        const movements = Object.values(state.customerInventoryMovements)
+          .filter((m) => m.document_id === documentId)
+          .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+        if (movements.length === 0) {
+          return { success: false, error: 'This challan has no lines to edit.' };
+        }
+
+        const movementIds = new Set(movements.map((m) => m.id));
+        const billed = Object.values(state.invoiceAllocations).some(
+          (a) =>
+            movementIds.has(a.customer_inventory_movement_id) &&
+            state.invoices[a.invoice_id]?.status !== 'CANCELLED'
+        );
+        if (billed) {
+          return {
+            success: false,
+            error: 'This challan is billed on an invoice. Delete or edit that invoice first, then change the challan.'
+          };
+        }
+        if (
+          header.document_type === 'RETURN' &&
+          movements.some((m) => (m.credit_applied_amount || 0) > 0)
+        ) {
+          return {
+            success: false,
+            error: 'This return slip already fed its credit into an invoice and cannot be edited.'
+          };
+        }
+
+        let nextDate = header.document_date;
+        if (patch.documentDate && patch.documentDate !== header.document_date) {
+          if (Number.isNaN(Date.parse(patch.documentDate))) {
+            return { success: false, error: 'Challan date is invalid.' };
+          }
+          nextDate = patch.documentDate;
+        }
+
+        let nextQtys = movements.map((m) => m.quantity);
+        if (patch.lines) {
+          if (patch.lines.length !== movements.length) {
+            return {
+              success: false,
+              error: 'Challan lines cannot be added or removed — change the quantities only.'
+            };
+          }
+          const byId = new Map(patch.lines.map((l) => [l.movementId, l.quantity]));
+          for (const m of movements) {
+            if (!byId.has(m.id)) {
+              return {
+                success: false,
+                error: 'Challan lines cannot be added or removed — change the quantities only.'
+              };
+            }
+          }
+          nextQtys = movements.map((m) => byId.get(m.id) as number);
+        }
+
+        const deltaPrimary: Record<string, number> = {};
+        for (let i = 0; i < movements.length; i += 1) {
+          const m = movements[i];
+          const q = nextQtys[i];
+          if (!(q > 0) || !Number.isFinite(q)) {
+            return { success: false, error: 'All challan quantities must be greater than zero.' };
+          }
+          const product = state.products[m.product_id];
+          if (!product) return { success: false, error: `Product not found: ${m.product_id}` };
+          const pUnits = Object.values(state.productUnits).filter(
+            (pu) => pu.product_id === m.product_id
+          );
+          const oldPrimary = convertQuantity(m.quantity, m.unit_id, product.primary_unit_id, pUnits);
+          const newPrimary = convertQuantity(q, m.unit_id, product.primary_unit_id, pUnits);
+          deltaPrimary[m.product_id] = roundCurrency(
+            (deltaPrimary[m.product_id] || 0) + (newPrimary - oldPrimary)
+          );
+        }
+
+        for (const [pid, delta] of Object.entries(deltaPrimary)) {
+          if (delta === 0) continue;
+          const name = state.products[pid]?.product_name || 'item';
+          if (header.document_type === 'DISPATCH') {
+            if (delta > 0) {
+              const stock = state.getCurrentCompanyStock(pid);
+              if (stock < delta) {
+                return {
+                  success: false,
+                  error: `Insufficient company warehouse stock for "${name}". Available: ${stock}, extra needed: ${delta}`
+                };
+              }
+            }
+            const held = state.getCustomerProductInventory(header.customer_id, pid);
+            if (roundCurrency(held + delta) < 0) {
+              return {
+                success: false,
+                error: `Cannot reduce this challan: "${name}" is already returned or billed beyond what this delivery still covers.`
+              };
+            }
+          } else {
+            const stock = state.getCurrentCompanyStock(pid);
+            if (roundCurrency(stock + delta) < 0) {
+              return {
+                success: false,
+                error: `Cannot reduce this return: company stock for "${name}" would go negative.`
+              };
+            }
+            if (delta > 0) {
+              const held = state.getCustomerProductInventory(header.customer_id, pid);
+              if (held < delta) {
+                return {
+                  success: false,
+                  error: `Cannot return more than delivered for "${name}". Held: ${held}, extra return attempted: ${delta}`
+                };
+              }
+            }
+          }
+        }
+
+        const updatedCims: CustomerInventoryMovement[] = [];
+        const updatedIms: InventoryMovement[] = [];
+        movements.forEach((m, i) => {
+          const q = nextQtys[i];
+          if (roundCurrency(q) === roundCurrency(m.quantity) && nextDate === m.movement_date) return;
+          updatedCims.push({ ...m, quantity: q, movement_date: nextDate });
+          const paired = Object.values(state.inventoryMovements).find(
+            (im) =>
+              im.reference_id === m.id &&
+              (im.movement_type === 'CUSTOMER_DISPATCH' || im.movement_type === 'CUSTOMER_RETURN')
+          );
+          if (paired) updatedIms.push({ ...paired, quantity: q, movement_date: nextDate });
+        });
+        const updatedHeader: DispatchDocument = { ...header, document_date: nextDate };
+
+        set((s) => {
+          const customerInventoryMovements = { ...s.customerInventoryMovements };
+          for (const m of updatedCims) customerInventoryMovements[m.id] = m;
+          const inventoryMovements = { ...s.inventoryMovements };
+          for (const m of updatedIms) inventoryMovements[m.id] = m;
+          return {
+            customerInventoryMovements,
+            inventoryMovements,
+            dispatchDocuments: { ...s.dispatchDocuments, [documentId]: updatedHeader }
+          };
+        });
+
+        persistChanges({
+          customerInventoryMovements: updatedCims as unknown as Record<string, unknown>[],
+          inventoryMovements: updatedIms as unknown as Record<string, unknown>[],
+          dispatchDocuments: [updatedHeader as unknown as Record<string, unknown>]
+        });
+
+        get().logAudit(
+          'CHALLAN_UPDATED',
+          'DISPATCH_DOCUMENT',
+          documentId,
+          {
+            number: header.document_number,
+            documentType: header.document_type,
+            documentDate: nextDate,
+            lines: movements.map((m, i) => ({ movementId: m.id, quantity: nextQtys[i] })),
+            previousDate: header.document_date,
+            previousLines: movements.map((m) => ({ movementId: m.id, quantity: m.quantity }))
+          },
+          null,
+          { customerId: header.customer_id }
+        );
+
+        return { success: true };
+      },
+
+      deleteChallan: (documentId) => {
+        const state = get();
+        const header = state.dispatchDocuments[documentId];
+        if (!header) {
+          return {
+            success: false,
+            error: 'Challan not found. Older challans without a document record cannot be deleted.'
+          };
+        }
+        const movements = Object.values(state.customerInventoryMovements).filter(
+          (m) => m.document_id === documentId
+        );
+        if (movements.length === 0) {
+          return { success: false, error: 'This challan has no lines to delete.' };
+        }
+        const movementIds = new Set(movements.map((m) => m.id));
+
+        const allocations = Object.values(state.invoiceAllocations).filter((a) =>
+          movementIds.has(a.customer_inventory_movement_id)
+        );
+        const liveAllocations = allocations.filter(
+          (a) => state.invoices[a.invoice_id]?.status !== 'CANCELLED'
+        );
+        if (liveAllocations.length > 0) {
+          return {
+            success: false,
+            error: 'This challan is billed on an invoice. Delete or edit that invoice first, then delete the challan.'
+          };
+        }
+        if (
+          header.document_type === 'RETURN' &&
+          movements.some((m) => (m.credit_applied_amount || 0) > 0)
+        ) {
+          return {
+            success: false,
+            error: 'This return slip already fed its credit into an invoice and cannot be deleted.'
+          };
+        }
+
+        const qtyPrimary: Record<string, number> = {};
+        for (const m of movements) {
+          const product = state.products[m.product_id];
+          if (!product) return { success: false, error: `Product not found: ${m.product_id}` };
+          const pUnits = Object.values(state.productUnits).filter(
+            (pu) => pu.product_id === m.product_id
+          );
+          const primary = convertQuantity(m.quantity, m.unit_id, product.primary_unit_id, pUnits);
+          qtyPrimary[m.product_id] = roundCurrency(
+            (qtyPrimary[m.product_id] || 0) + primary
+          );
+        }
+        for (const [pid, qty] of Object.entries(qtyPrimary)) {
+          const name = state.products[pid]?.product_name || 'item';
+          if (header.document_type === 'DISPATCH') {
+            const held = state.getCustomerProductInventory(header.customer_id, pid);
+            if (roundCurrency(held - qty) < 0) {
+              return {
+                success: false,
+                error: `Cannot delete this challan: the customer has already returned or billed "${name}" beyond what this delivery covers.`
+              };
+            }
+          } else {
+            const stock = state.getCurrentCompanyStock(pid);
+            if (stock < qty) {
+              return {
+                success: false,
+                error: `Cannot delete this return: company stock for "${name}" would go negative.`
+              };
+            }
+          }
+        }
+
+        // Company stock rows are linked back to the customer movement by
+        // reference_id (no FK), so they must be removed explicitly.
+        const pairedIms = Object.values(state.inventoryMovements).filter(
+          (im) =>
+            movementIds.has(im.reference_id) &&
+            (im.movement_type === 'CUSTOMER_DISPATCH' || im.movement_type === 'CUSTOMER_RETURN')
+        );
+
+        // Release the shared document number only when it was the LAST one
+        // issued; an older number leaves a gap and is never re-issued.
+        const rawNumber = header.document_number.trim();
+        const seq = /^\d+$/.test(rawNumber) ? Number(rawNumber) : null;
+        let settingsUpdate: BusinessSettings | null = null;
+        if (
+          seq !== null &&
+          Number.isInteger(seq) &&
+          state.businessSettings.document_next_number === seq + 1
+        ) {
+          const otherMax = Object.values(state.dispatchDocuments).reduce((max, other) => {
+            if (other.id === documentId) return max;
+            const t = other.document_number.trim();
+            return /^\d+$/.test(t) ? Math.max(max, Number(t)) : max;
+          }, 0);
+          if (otherMax < seq) {
+            settingsUpdate = {
+              ...state.businessSettings,
+              document_next_number: seq,
+              updated_at: new Date().toISOString()
+            };
+          }
+        }
+
+        set((s) => {
+          const customerInventoryMovements = { ...s.customerInventoryMovements };
+          for (const m of movements) delete customerInventoryMovements[m.id];
+          const inventoryMovements = { ...s.inventoryMovements };
+          for (const im of pairedIms) delete inventoryMovements[im.id];
+          const invoiceAllocations = { ...s.invoiceAllocations };
+          for (const a of allocations) delete invoiceAllocations[a.id];
+          const dispatchDocuments = { ...s.dispatchDocuments };
+          delete dispatchDocuments[documentId];
+          return {
+            customerInventoryMovements,
+            inventoryMovements,
+            invoiceAllocations,
+            dispatchDocuments,
+            businessSettings: settingsUpdate ?? s.businessSettings
+          };
+        });
+
+        persistChanges(
+          settingsUpdate
+            ? { businessSettings: [settingsUpdate as unknown as Record<string, unknown>] }
+            : {},
+          [
+            ...allocations.map((a) => ({ table: 'invoice_allocations', id: a.id })),
+            ...pairedIms.map((im) => ({ table: 'inventory_movements', id: im.id })),
+            ...movements.map((m) => ({ table: 'customer_inventory_movements', id: m.id })),
+            { table: 'dispatch_documents', id: documentId }
+          ]
+        );
+
+        get().logAudit(
+          'CHALLAN_DELETED',
+          'DISPATCH_DOCUMENT',
+          documentId,
+          {
+            number: header.document_number,
+            documentType: header.document_type,
+            customerId: header.customer_id,
+            lines: movements.map((m) => ({
+              productId: m.product_id,
+              unitId: m.unit_id,
+              quantity: m.quantity
+            })),
+            releasedNumber: settingsUpdate ? seq : null
+          },
+          null,
+          { deletedAt: new Date().toISOString() }
+        );
+
+        return { success: true };
+      },
+
       // Available return credit: what the customer's RETURN lines earned minus
       // what invoices already consumed (oldest returns first, partial ok).
       getCustomerReturnCredit: (customerId) => {
@@ -2575,6 +2968,364 @@ export const useAccountingStore = create<AccountingState>()(
           invoiceNumber: invoice.invoice_number,
           reason
         });
+
+        return { success: true };
+      },
+
+      updateInvoice: (invoiceId, patch) => {
+        const state = get();
+        const invoice = state.invoices[invoiceId];
+        if (!invoice) return { success: false, error: 'Invoice not found.' };
+        if (invoice.status === 'CANCELLED') {
+          return {
+            success: false,
+            error: 'A cancelled invoice stays in the register as a record and cannot be edited.'
+          };
+        }
+
+        const existingItems = Object.values(state.invoiceItems)
+          .filter((i) => i.invoice_id === invoiceId)
+          .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+        const allocations = Object.values(state.invoiceAllocations).filter(
+          (a) => a.invoice_id === invoiceId
+        );
+        const activePayments = Object.values(state.invoicePayments).filter(
+          (p) => p.invoice_id === invoiceId && p.status === 'ACTIVE'
+        );
+        const isFinalized = invoice.status === 'FINALIZED';
+
+        if (isFinalized) {
+          if (activePayments.length > 0) {
+            return {
+              success: false,
+              error: 'This invoice has payments recorded. Cancel the payments before editing it.'
+            };
+          }
+          if (patch.customerId && patch.customerId !== invoice.customer_id) {
+            return { success: false, error: 'The customer cannot be changed on a finalized invoice.' };
+          }
+          if (patch.invoiceDate && patch.invoiceDate !== invoice.invoice_date) {
+            return { success: false, error: 'The invoice date cannot be changed once the invoice is finalized.' };
+          }
+          if (patch.items) {
+            return {
+              success: false,
+              error: 'Only notes and other charges can be changed on a finalized invoice.'
+            };
+          }
+        }
+
+        // The document number is frozen, so its FY is frozen too: a date edit
+        // may never move the bill into another financial year.
+        let nextDate = invoice.invoice_date;
+        if (patch.invoiceDate && patch.invoiceDate !== invoice.invoice_date) {
+          if (Number.isNaN(Date.parse(patch.invoiceDate))) {
+            return { success: false, error: 'Invoice date is invalid.' };
+          }
+          if (getFyForDate(patch.invoiceDate) !== invoice.fy) {
+            return {
+              success: false,
+              error: `Invoice #${invoice.invoice_number} belongs to FY ${invoice.fy}. Its date cannot move it to another financial year — keep the number frozen and create a new invoice instead.`
+            };
+          }
+          nextDate = patch.invoiceDate;
+        }
+
+        const nextCustomerId = patch.customerId || invoice.customer_id;
+        const nextCustomer = state.customers[nextCustomerId];
+        if (!nextCustomer) return { success: false, error: 'Customer not found.' };
+        const customerChanged = nextCustomerId !== invoice.customer_id;
+        if (customerChanged && allocations.length > 0) {
+          return {
+            success: false,
+            error: 'This invoice is linked to challans of its original customer. Change the billing through the challans instead of moving the invoice.'
+          };
+        }
+
+        const nextOther =
+          patch.otherCharges === undefined ? invoice.other_charges : roundCurrency(patch.otherCharges);
+        if (!Number.isFinite(nextOther) || nextOther < 0) {
+          return { success: false, error: 'Other charges must be a valid non-negative amount.' };
+        }
+
+        const isCash = (invoice.document_type ?? 'GST_INVOICE') === 'CASH_MEMO';
+        const gstRate = isCash ? 0 : state.businessSettings.default_gst_rate;
+        const customerStateCode = getCustomerStateCode(nextCustomer);
+        const now = new Date().toISOString();
+
+        let nextItems: InvoiceItem[] = existingItems;
+        let itemDeletes: Array<{ table: string; id: string }> = [];
+        let itemUpserts: InvoiceItem[] = [];
+
+        if (patch.items) {
+          if (patch.items.length === 0) {
+            return { success: false, error: 'Invoice must contain at least one line item.' };
+          }
+          if (allocations.length > 0) {
+            // The billed challan trail is tied to these lines; changing what
+            // was billed would silently desync the ledger.
+            if (patch.items.length !== existingItems.length) {
+              return {
+                success: false,
+                error: 'This invoice is linked to challans. Its lines cannot be added or removed — change the price or discount only.'
+              };
+            }
+            for (let i = 0; i < patch.items.length; i += 1) {
+              const next = patch.items[i];
+              const prev = existingItems[i];
+              if (
+                !prev ||
+                prev.product_id !== next.productId ||
+                prev.unit_id !== next.unitId ||
+                roundCurrency(prev.quantity) !== roundCurrency(next.quantity)
+              ) {
+                return {
+                  success: false,
+                  error: 'This invoice is linked to challans. Product, unit and quantity are locked — change the price or discount only.'
+                };
+              }
+            }
+          }
+          for (const line of patch.items) {
+            if (!(line.quantity > 0) || !Number.isFinite(line.quantity)) {
+              return { success: false, error: 'All invoice quantities must be greater than zero.' };
+            }
+            if (!(line.unitPrice > 0) || !Number.isFinite(line.unitPrice)) {
+              return {
+                success: false,
+                error: `Set a price before billing "${state.products[line.productId]?.product_name || 'item'}".`
+              };
+            }
+            if (!state.products[line.productId]) {
+              return { success: false, error: `Product not found: ${line.productId}` };
+            }
+          }
+
+          const built: InvoiceItem[] = patch.items.map((line, index) => {
+            const prod = state.products[line.productId];
+            const uom = state.uoms[line.unitId];
+            const prev = existingItems[index];
+            const financials = calculateLineItemFinancials(
+              line.quantity,
+              line.unitPrice,
+              line.discount || 0,
+              gstRate,
+              0,
+              state.businessSettings.state_code,
+              customerStateCode,
+              state.businessSettings.gst_price_mode
+            );
+            return {
+              id: prev?.id ?? `ii-${invoiceId}-e${index}-${Date.now()}`,
+              invoice_id: invoiceId,
+              product_id: line.productId,
+              product_name_snapshot: prod?.product_name || 'Item',
+              hsn_snapshot: prod?.hsn_code || '',
+              unit_id: line.unitId,
+              uom_snapshot: uom?.code || 'PCS',
+              quantity: line.quantity,
+              unit_price: line.unitPrice,
+              discount: line.discount || 0,
+              taxable_amount: financials.taxableAmount,
+              gst_rate: gstRate,
+              cgst: financials.cgst,
+              sgst: financials.sgst,
+              igst: financials.igst,
+              extra_charges: 0,
+              line_total: financials.lineTotal,
+              created_at: prev?.created_at ?? now
+            };
+          });
+
+          itemDeletes = existingItems
+            .slice(built.length)
+            .map((i) => ({ table: 'invoice_items', id: i.id }));
+          itemUpserts = built;
+          nextItems = built;
+        }
+
+        const totals = calculateInvoiceTotals(nextItems, nextOther);
+        const updated: Invoice = {
+          ...invoice,
+          customer_id: nextCustomerId,
+          invoice_date: nextDate,
+          subtotal: totals.subtotal,
+          discount: totals.discount,
+          taxable_amount: totals.taxableAmount,
+          cgst: totals.cgst,
+          sgst: totals.sgst,
+          igst: totals.igst,
+          other_charges: totals.otherCharges,
+          grand_total: totals.grandTotal,
+          notes: patch.notes === undefined ? invoice.notes : patch.notes,
+          customer_snapshot: customerChanged
+            ? {
+                customer_name: nextCustomer.customer_name,
+                gujarati_name: nextCustomer.gujarati_name?.trim() || null,
+                pan: nextCustomer.pan,
+                gst_number: nextCustomer.gst_number,
+                email: '',
+                mobile: nextCustomer.mobile,
+                address: nextCustomer.address,
+                city: nextCustomer.city,
+                state: nextCustomer.state,
+                country: nextCustomer.country,
+                postal_code: nextCustomer.postal_code,
+                state_code: customerStateCode
+              }
+            : invoice.customer_snapshot,
+          updated_at: now
+        };
+
+        set((s) => {
+          const nextInvoiceItems = { ...s.invoiceItems };
+          for (const d of itemDeletes) delete nextInvoiceItems[d.id];
+          for (const item of itemUpserts) nextInvoiceItems[item.id] = item;
+          return {
+            invoices: { ...s.invoices, [invoiceId]: updated },
+            invoiceItems: nextInvoiceItems
+          };
+        });
+
+        persistChanges(
+          {
+            invoices: [updated as unknown as Record<string, unknown>],
+            ...(itemUpserts.length > 0
+              ? { invoiceItems: itemUpserts as unknown as Record<string, unknown>[] }
+              : {})
+          },
+          itemDeletes
+        );
+
+        get().logAudit(
+          'INVOICE_UPDATED',
+          'INVOICE',
+          invoiceId,
+          {
+            invoiceNumber: invoice.invoice_number,
+            customerId: nextCustomerId,
+            invoiceDate: nextDate,
+            grandTotal: updated.grand_total,
+            status: updated.status,
+            lineCount: nextItems.length
+          },
+          {
+            customerId: invoice.customer_id,
+            invoiceDate: invoice.invoice_date,
+            grandTotal: invoice.grand_total,
+            otherCharges: invoice.other_charges,
+            notes: invoice.notes
+          }
+        );
+
+        return { success: true };
+      },
+
+      deleteInvoice: (invoiceId) => {
+        const state = get();
+        const invoice = state.invoices[invoiceId];
+        if (!invoice) return { success: false, error: 'Invoice not found.' };
+        if (invoice.status === 'CANCELLED') {
+          return {
+            success: false,
+            error: 'A cancelled invoice stays in the register as a record and cannot be deleted.'
+          };
+        }
+
+        const items = Object.values(state.invoiceItems).filter((i) => i.invoice_id === invoiceId);
+        const allocations = Object.values(state.invoiceAllocations).filter(
+          (a) => a.invoice_id === invoiceId
+        );
+        const payments = Object.values(state.invoicePayments).filter(
+          (p) => p.invoice_id === invoiceId
+        );
+        if (payments.some((p) => p.status === 'ACTIVE')) {
+          return {
+            success: false,
+            error: `Invoice #${invoice.invoice_number} has payments recorded. Cancel the payments first, then delete the invoice.`
+          };
+        }
+
+        // Release the number only when it is the LAST one issued in its series
+        // (GST or CM): the next invoice then reuses it. An older number leaves
+        // a gap and is never re-issued, so two live documents can never share
+        // a number.
+        const isCash = (invoice.document_type ?? 'GST_INVOICE') === 'CASH_MEMO';
+        const seriesKey = isCash ? `CM-${invoice.fy}` : invoice.fy;
+        const series = Object.values(state.invoiceSeries).find((s) => s.fy === seriesKey);
+        const seq = isCash
+          ? (() => {
+              const m = /^CM-(\d+)$/.exec(invoice.invoice_number.trim());
+              return m ? Number(m[1]) : null;
+            })()
+          : /^\d+$/.test(invoice.invoice_number.trim())
+            ? Number(invoice.invoice_number.trim())
+            : null;
+        let seriesUpdate: InvoiceSeries | null = null;
+        if (series && seq !== null && Number.isInteger(seq) && series.next_number === seq + 1) {
+          const otherMax = Object.values(state.invoices).reduce((max, other) => {
+            if (other.id === invoiceId || other.fy !== invoice.fy) return max;
+            if ((other.document_type ?? 'GST_INVOICE') !== (invoice.document_type ?? 'GST_INVOICE')) {
+              return max;
+            }
+            const n = isCash
+              ? (() => {
+                  const m = /^CM-(\d+)$/.exec(other.invoice_number.trim());
+                  return m ? Number(m[1]) : null;
+                })()
+              : /^\d+$/.test(other.invoice_number.trim())
+                ? Number(other.invoice_number.trim())
+                : null;
+            return n !== null && Number.isInteger(n) ? Math.max(max, n) : max;
+          }, 0);
+          if (otherMax < seq) {
+            seriesUpdate = { ...series, next_number: seq };
+          }
+        }
+
+        const now = new Date().toISOString();
+        set((s) => {
+          const invoices = { ...s.invoices };
+          delete invoices[invoiceId];
+          const invoiceItems = { ...s.invoiceItems };
+          for (const i of items) delete invoiceItems[i.id];
+          const invoiceAllocations = { ...s.invoiceAllocations };
+          for (const a of allocations) delete invoiceAllocations[a.id];
+          const invoicePayments = { ...s.invoicePayments };
+          for (const p of payments) delete invoicePayments[p.id];
+          const invoiceSeries = seriesUpdate
+            ? { ...s.invoiceSeries, [seriesUpdate.id]: seriesUpdate }
+            : s.invoiceSeries;
+          return { invoices, invoiceItems, invoiceAllocations, invoicePayments, invoiceSeries };
+        });
+
+        persistChanges(
+          seriesUpdate
+            ? { invoiceSeries: [seriesUpdate as unknown as Record<string, unknown>] }
+            : {},
+          [
+            ...allocations.map((a) => ({ table: 'invoice_allocations', id: a.id })),
+            ...items.map((i) => ({ table: 'invoice_items', id: i.id })),
+            ...payments.map((p) => ({ table: 'invoice_payments', id: p.id })),
+            { table: 'invoices', id: invoiceId }
+          ]
+        );
+
+        get().logAudit(
+          'INVOICE_DELETED',
+          'INVOICE',
+          invoiceId,
+          {
+            invoiceNumber: invoice.invoice_number,
+            fy: invoice.fy,
+            customerName: invoice.customer_snapshot.customer_name,
+            grandTotal: invoice.grand_total,
+            status: invoice.status,
+            releasedNumber: seriesUpdate ? seq : null
+          },
+          null,
+          { deletedAt: now }
+        );
 
         return { success: true };
       },

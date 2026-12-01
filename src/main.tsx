@@ -58,6 +58,10 @@ declare global {
         delete: (entityType: string, id: string) => Promise<boolean>;
         loadAll: () => Promise<Record<string, unknown>>;
         persistChanges: (payload: Record<string, unknown[]>) => Promise<boolean>;
+        applyChanges: (payload: {
+          upserts?: Record<string, unknown[]>;
+          deletes?: Array<{ table: string; id: string }>;
+        }) => Promise<boolean>;
       };
       business_settings: {
         upsert: (data: unknown) => Promise<boolean>;

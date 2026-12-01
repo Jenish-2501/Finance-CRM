@@ -9,13 +9,15 @@ import {
   FileCheck,
   Printer,
   Trash2,
-  PlusCircle
+  PlusCircle,
+  Pencil
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { Button, Card, CardHeader, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Alert, Input, Label, Select } from '../components/ui';
 import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
 import { DeliveryChallanPrintView } from '../components/challan/DeliveryChallanPrintView';
+import { ChallanEditModal } from '../components/challan/ChallanEditModal';
 import { useT } from '../i18n';
 import type { CustomerInventoryMovement } from '../types/database';
 
@@ -72,6 +74,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
     invoiceAllocations,
     dispatchBatchInventoryToCustomer,
     returnBatchFromCustomer,
+    deleteChallan,
     getCustomerProductInventory,
     suggestNextDocumentNumber,
     getCustomerInventorySummary,
@@ -86,6 +89,27 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
   const [isReturnModalOpen, setIsReturnModalOpen] = useState(false);
   const [selectedChallanRef, setSelectedChallanRef] = useState<string | null>(null);
   const [printDirection, setPrintDirection] = useState<'dispatch' | 'return'>('dispatch');
+  const [editingChallanId, setEditingChallanId] = useState<string | null>(null);
+
+  // Document header (if any) behind a holdings card. Older rows without a
+  // dispatch_documents record expose only print — there is no header to edit
+  // or delete, and the store refuses those by the same rule.
+  const headerForCard = (cardKey: string) => dispatchDocuments[cardKey];
+
+  const cardCreditConsumed = (cardKey: string): boolean =>
+    Object.values(customerInventoryMovements).some(
+      (m) => m.document_id === cardKey && (m.credit_applied_amount || 0) > 0
+    );
+
+  const handleDeleteChallan = (documentId: string, number: string) => {
+    if (!window.confirm(t('customerInventory.challanDeleteConfirm', { ref: number }))) return;
+    const result = deleteChallan(documentId);
+    if (!result.success) {
+      window.alert(result.error || t('customerInventory.errChallanSave'));
+      return;
+    }
+    if (editingChallanId === documentId) setEditingChallanId(null);
+  };
 
   const openPrint = (referenceId: string, direction: 'dispatch' | 'return') => {
     setPrintDirection(direction);
@@ -744,16 +768,42 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                         <TD className="text-center text-muted-foreground">—</TD>
                         <TD className="text-center text-muted-foreground">—</TD>
                         <TD className="text-right">
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            onClick={() => openPrint(rc.lines[0]?.referenceId || rc.number, 'return')}
-                            title={t('customerInventory.printChallanTitle')}
-                            className="text-[11px] shadow-2xs"
-                          >
-                            <Printer className="w-3.5 h-3.5 text-primary-foreground" />
-                            <span>{t('customerInventory.printChallan')}</span>
-                          </Button>
+                          <div className="flex justify-end items-center gap-1.5">
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              onClick={() => openPrint(rc.lines[0]?.referenceId || rc.number, 'return')}
+                              title={t('customerInventory.printChallanTitle')}
+                              className="text-[11px] shadow-2xs"
+                            >
+                              <Printer className="w-3.5 h-3.5 text-primary-foreground" />
+                              <span>{t('customerInventory.printChallan')}</span>
+                            </Button>
+                            {headerForCard(rc.key) && !cardCreditConsumed(rc.key) && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => setEditingChallanId(rc.key)}
+                                title={t('customerInventory.editChallanTitle', { ref: rc.number })}
+                                className="text-[11px] px-2 py-1"
+                              >
+                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span className="sr-only">{t('customerInventory.editChallan')}</span>
+                              </Button>
+                            )}
+                            {headerForCard(rc.key) && !cardCreditConsumed(rc.key) && (
+                              <Button
+                                variant="destructive-outline"
+                                size="sm"
+                                onClick={() => handleDeleteChallan(rc.key, rc.number)}
+                                title={t('customerInventory.deleteChallan')}
+                                className="text-[11px] px-2 py-1"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span className="sr-only">{t('customerInventory.deleteChallan')}</span>
+                              </Button>
+                            )}
+                          </div>
                         </TD>
                       </TR>
                     );
@@ -843,6 +893,30 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                             <Printer className="w-3.5 h-3.5 text-primary-foreground" />
                             <span>{t('customerInventory.printChallan')}</span>
                           </Button>
+                          {headerForCard(ch.key) && ch.status === 'UNBILLED' && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setEditingChallanId(ch.key)}
+                              title={t('customerInventory.editChallanTitle', { ref: ch.number })}
+                              className="text-[11px] px-2 py-1"
+                            >
+                              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span className="sr-only">{t('customerInventory.editChallan')}</span>
+                            </Button>
+                          )}
+                          {headerForCard(ch.key) && ch.status === 'UNBILLED' && (
+                            <Button
+                              variant="destructive-outline"
+                              size="sm"
+                              onClick={() => handleDeleteChallan(ch.key, ch.number)}
+                              title={t('customerInventory.deleteChallan')}
+                              className="text-[11px] px-2 py-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span className="sr-only">{t('customerInventory.deleteChallan')}</span>
+                            </Button>
+                          )}
                           {onOpenBillingForCustomer && ch.status !== 'BILLED' && (
                             <Button
                               variant="success"
@@ -1548,6 +1622,23 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
             challanReference={selectedChallanRef}
             direction={printDirection}
             onClose={() => closePrint()}
+          />
+        </Modal>
+      )}
+      {/* Challan editor — date and per-line quantities only; the number is fixed. */}
+      {editingChallanId && dispatchDocuments[editingChallanId] && (
+        <Modal
+          isOpen={Boolean(editingChallanId)}
+          onClose={() => setEditingChallanId(null)}
+          title={t('customerInventory.editChallanTitle', {
+            ref: dispatchDocuments[editingChallanId].document_number
+          })}
+          subtitle={customers[dispatchDocuments[editingChallanId].customer_id]?.customer_name}
+          maxWidth="lg"
+        >
+          <ChallanEditModal
+            documentId={editingChallanId}
+            onClose={() => setEditingChallanId(null)}
           />
         </Modal>
       )}

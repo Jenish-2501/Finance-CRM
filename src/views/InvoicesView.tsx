@@ -11,13 +11,16 @@ import {
   Printer,
   MoreVertical,
   ChevronDown,
-  ChevronRight
+  ChevronRight,
+  Pencil,
+  Trash2
 } from 'lucide-react';
 import { Badge } from '../components/common/Badge';
 import { Modal } from '../components/common/Modal';
 import { QuantityCell } from '../components/common/QuantityCell';
 import { Button, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
 import { InvoicePrintView } from '../components/invoice/InvoicePrintView';
+import { InvoiceEditModal } from '../components/invoice/InvoiceEditModal';
 import { useT } from '../i18n';
 
 interface InvoicesViewProps {
@@ -96,12 +99,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     invoicePayments,
     finalizeInvoice,
     cancelInvoice,
+    deleteInvoice,
     getInvoiceOutstanding
   } = useAccountingStore();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | InvoiceStatus>('ALL');
   const [activeInvoiceId, setActiveInvoiceId] = useState<string | null>(selectedInvoiceId);
+  const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   // Expandable row: which invoice's challan trail is open under its row.
   const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
 
@@ -134,6 +139,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
   const handleCancel = (id: string, reason: string) => {
     cancelInvoice(id, reason);
+  };
+
+  const handleDelete = (inv: Invoice) => {
+    if (!window.confirm(t('invoices.deleteConfirm', { number: inv.invoice_number }))) return;
+    const result = deleteInvoice(inv.id);
+    if (!result.success) {
+      window.alert(result.error || t('invoices.errSave'));
+      return;
+    }
+    if (activeInvoiceId === inv.id) setActiveInvoiceId(null);
+    if (editingInvoiceId === inv.id) setEditingInvoiceId(null);
   };
 
   // Direct document actions — same builder/bytes as the preview modal.
@@ -230,6 +246,25 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         icon: <Printer className="w-3.5 h-3.5 text-muted-foreground" aria-hidden="true" />,
         onClick: () => void handlePrint(inv, 'both')
       },
+      ...(inv.status !== 'CANCELLED'
+        ? [
+            {
+              key: 'edit',
+              label: t('invoices.edit'),
+              icon: <Pencil className="w-3.5 h-3.5 text-muted-foreground" aria-hidden="true" />,
+              onClick: () => {
+                setActiveInvoiceId(null);
+                setEditingInvoiceId(inv.id);
+              }
+            },
+            {
+              key: 'delete',
+              label: t('invoices.delete'),
+              icon: <Trash2 className="w-3.5 h-3.5 text-destructive" aria-hidden="true" />,
+              onClick: () => handleDelete(inv)
+            }
+          ]
+        : []),
       ...(inv.status === 'FINALIZED' && outstanding > 0 && onOpenPaymentModal
         ? [
             {
@@ -529,6 +564,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             onClose={() => setActiveInvoiceId(null)}
             onFinalize={() => handleFinalize(activeInvoice.id)}
             onCancel={(reason) => handleCancel(activeInvoice.id, reason)}
+            onEdit={
+              activeInvoice.status !== 'CANCELLED'
+                ? () => {
+                    setEditingInvoiceId(activeInvoice.id);
+                    setActiveInvoiceId(null);
+                  }
+                : undefined
+            }
+            onDelete={
+              activeInvoice.status !== 'CANCELLED' ? () => handleDelete(activeInvoice) : undefined
+            }
             onOpenPayment={
               onOpenPaymentModal
                 ? () => {
@@ -538,6 +584,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   }
                 : undefined
             }
+          />
+        </Modal>
+      )}
+
+      {/* Invoice editor — the number is frozen; only content changes. */}
+      {editingInvoiceId && invoices[editingInvoiceId] && (
+        <Modal
+          isOpen={Boolean(editingInvoiceId)}
+          onClose={() => setEditingInvoiceId(null)}
+          title={t('invoices.editTitle', { number: invoices[editingInvoiceId].invoice_number })}
+          subtitle={invoices[editingInvoiceId].customer_snapshot.customer_name}
+          maxWidth="4xl"
+        >
+          <InvoiceEditModal
+            invoice={invoices[editingInvoiceId]}
+            items={Object.values(invoiceItems).filter((i) => i.invoice_id === editingInvoiceId)}
+            allocations={Object.values(invoiceAllocations).filter(
+              (a) => a.invoice_id === editingInvoiceId
+            )}
+            onClose={() => setEditingInvoiceId(null)}
           />
         </Modal>
       )}

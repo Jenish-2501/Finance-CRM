@@ -340,55 +340,60 @@ function businessHeader(
     stampSub?: string;
     metaRight: Array<[string, string]>;
   },
-  page: { width: number; margin: number; compact?: boolean; top?: number } = { width: PAGE_W, margin: MARGIN }
+  page: { width: number; margin: number; compact?: boolean; top?: number; fontScale?: number } = { width: PAGE_W, margin: MARGIN }
 ): number {
   const w = page.width;
   const m = page.margin;
   const compact = page.compact === true;
+  // Opt-in type scale: the invoice/ledger raise their header type for
+  // readability while the challan booklet keeps its page-fit metrics.
+  const scale = page.fontScale !== undefined && page.fontScale > 0 ? page.fontScale : 1;
+  const sz = (pt: number) => pt * scale;
+  const sp = (mm: number) => mm * scale;
   let y = page.top ?? 16;
   doc.setFont(SANS, 'bold');
-  doc.setFontSize(compact ? 12.5 : 16);
+  doc.setFontSize(sz(compact ? 12.5 : 16));
   doc.setTextColor(...INK);
   doc.text(opts.name.toUpperCase().substring(0, 42), m, y);
-  y += compact ? 4.5 : 5.5;
+  y += sp(compact ? 4.5 : 5.5);
   doc.setFont(SANS, 'normal');
-  doc.setFontSize(compact ? 8 : 8.5);
+  doc.setFontSize(sz(compact ? 8 : 8.5));
   doc.setTextColor(...MUTED);
   if (opts.sub) {
     doc.text(opts.sub.substring(0, 80), m, y);
-    y += 4.5;
+    y += sp(4.5);
   }
   doc.text(opts.address.substring(0, 95), m, y);
-  y += 4.5;
+  y += sp(4.5);
   doc.setFont(MONO, 'normal');
-  doc.setFontSize(compact ? 7.5 : 8);
+  doc.setFontSize(sz(compact ? 7.5 : 8));
   doc.setTextColor(...INK);
   for (const line of opts.metaLines) {
     doc.text(line.substring(0, 95), m, y);
-    y += 4;
+    y += sp(4);
   }
 
   // Right stamp block: label optically centered both ways via middle baseline.
-  const stampW = compact ? 40 : 52;
-  const stampH = compact ? 7.5 : 9;
+  const stampW = sp(compact ? 40 : 52);
+  const stampH = sp(compact ? 7.5 : 9);
   const stampTop = 14;
   doc.setFillColor(...INK);
   doc.roundedRect(w - m - stampW, stampTop, stampW, stampH, 1.5, 1.5, 'F');
   doc.setFont(MONO, 'bold');
-  doc.setFontSize(compact ? 8 : 9);
+  doc.setFontSize(sz(compact ? 8 : 9));
   doc.setTextColor(255, 255, 255);
   doc.text(opts.stamp, w - m - stampW / 2, stampTop + stampH / 2, { align: 'center', baseline: 'middle' });
   // Meta block hugs the stamp: no dead gap, even rhythm between rows.
-  let ry = stampTop + stampH + (compact ? 2.5 : 5.5);
+  let ry = stampTop + stampH + sp(compact ? 2.5 : 5.5);
   if (opts.stampSub) {
     doc.setFont(MONO, 'bold');
-    doc.setFontSize(7.5);
+    doc.setFontSize(sz(7.5));
     doc.setTextColor(...MUTED);
     doc.text(opts.stampSub, w - m, ry, { align: 'right' });
-    ry += 4.5;
+    ry += sp(4.5);
   }
   doc.setFont(MONO, 'normal');
-  doc.setFontSize(compact ? 7.5 : 8);
+  doc.setFontSize(sz(compact ? 7.5 : 8));
   // Compact mode: each label hugs its own value (measured per row) instead of
   // labels pinned 62mm away — tight pairs, right edges aligned, never clipped.
   for (const [label, value] of opts.metaRight) {
@@ -402,14 +407,14 @@ function businessHeader(
     doc.setFont(MONO, 'bold');
     doc.text(vText, w - m, ry, { align: 'right' });
     doc.setFont(MONO, 'normal');
-    ry += compact ? 3.4 : 4.2;
+    ry += sp(compact ? 3.4 : 4.2);
   }
 
-  y = Math.max(y, ry) + 3;
+  y = Math.max(y, ry) + sp(3);
   doc.setDrawColor(...INK);
   doc.setLineWidth(0.7);
   doc.line(m, y, w - m, y);
-  return y + 6;
+  return y + sp(6);
 }
 
 function totalsBlock(
@@ -448,6 +453,31 @@ function totalsBlock(
 // ---------------------------------------------------------------------------
 // TAX INVOICE
 // ---------------------------------------------------------------------------
+
+/**
+ * A4 invoice paper type sizes (pt). Client feedback: the printed invoice read
+ * too small, so the whole paper was stepped up from the old 6-7.5pt body. The
+ * header scale also applies to the challan ledger so the merged ledger+invoice
+ * print carries one consistent letterhead. The challan booklet has its own
+ * tighter page-fit metrics and is intentionally not scaled here.
+ */
+export const INVOICE_FONT = {
+  /** Multiplier on the shared A4 letterhead (name/address/meta/stamp). */
+  header: 1.18,
+  billTo: 8,
+  billToHead: 7.5,
+  item: 7.5,
+  itemHead: 8,
+  totals: 8,
+  amountWords: 8.5,
+  note: 8.5,
+  bank: 8,
+  bankHead: 8,
+  payments: 8,
+  footer: 9,
+  footerSub: 8.5
+} as const;
+
 export interface InvoicePdfInput {
   invoice: Invoice;
   /** Invoice lines; `gramsPerPiece` (attached by buildInvoiceModeDoc when the
@@ -490,8 +520,9 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   // Payments tab, like any invoice).
   const isCash = invoice.document_type === 'CASH_MEMO';
 
-  // Compact invoice header (same structure as the preview, denser metrics so
-  // 8-10 item lines still fit a single A4 page).
+  // Invoice header, scaled up from the old compact metrics after client
+  // feedback that the printed paper read too small. The line spacing scales
+  // with the type so rows never collide; 8-10 item lines still fit one A4.
   let y = businessHeader(doc, {
     name: str(biz.business_name || biz.legal_name, 'Business'),
     sub:
@@ -522,7 +553,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
         ? []
         : [['Place of Supply:', `${str(cust.state)} (${str(cust.state_code)})`] as [string, string]])
     ]
-  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12 });
+  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: INVOICE_FONT.header });
 
   // Bill-to: one ruled full-width cell (the Gujarati nickname REPLACES the
   // English name inline — the first cell line holds a same-height placeholder
@@ -535,7 +566,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   // size): the first cell line holds a same-height placeholder and the
   // shaped image is drawn over it. Falls back to English when absent.
   const invGu = (input.customerGujaratiName ?? cust.gujarati_name ?? '').trim();
-  const invGuImg = invGu ? gujaratiInlineImage(invGu, 7) : null;
+  const invGuImg = invGu ? gujaratiInlineImage(invGu, INVOICE_FONT.billTo) : null;
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
@@ -547,13 +578,13 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
         : `${invGuImg ? GU_NAME_PLACEHOLDER : str(cust.customer_name)}\n${custAddr}\nGSTIN: ${str(cust.gst_number, 'N/A / Unregistered')}  |  PAN: ${str(cust.pan, 'N/A')}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`,
     ]],
     theme: 'grid',
-    styles: { font: SANS, fontSize: 7, textColor: INK, cellPadding: 1.5, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { fontStyle: 'bold', fontSize: 6.5, textColor: [255, 255, 255], fillColor: INK },
+    styles: { font: SANS, fontSize: INVOICE_FONT.billTo, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { fontStyle: 'bold', fontSize: INVOICE_FONT.billToHead, textColor: [255, 255, 255], fillColor: INK },
     didDrawCell: (d) => {
       if (!invGuImg || d.section !== 'body' || d.row.index !== 0 || d.column.index !== 0) return;
-      const lineH = pdfLineHeight(7);
-      const top = d.cell.y + 1.5;
-      doc.addImage(invGuImg.dataUrl, 'PNG', d.cell.x + 1.5, top + (lineH - invGuImg.h) / 2, invGuImg.w, invGuImg.h);
+      const lineH = pdfLineHeight(INVOICE_FONT.billTo);
+      const top = d.cell.y + 1.6;
+      doc.addImage(invGuImg.dataUrl, 'PNG', d.cell.x + 1.6, top + (lineH - invGuImg.h) / 2, invGuImg.w, invGuImg.h);
     },
   });
   y = tableEndY(doc) + 3;
@@ -563,15 +594,18 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   // column at all.
   const gstCol = !isCash;
   const span = gstCol ? 8 : 7;
+  // Column widths are budgeted for the larger 7.5pt figures (a 16-character
+  // "Rs. 12,34,567.89" must never wrap); the description column absorbs the
+  // difference and wraps long product names instead.
   const itemColumnStyles = {
-    0: { halign: 'center' as const, cellWidth: 8 },
-    2: { cellWidth: 16 },
-    3: { halign: 'right' as const, cellWidth: 14 },
-    4: { halign: 'right' as const, cellWidth: 11 },
-    5: { halign: 'right' as const, cellWidth: 22 },
-    6: { halign: 'right' as const, cellWidth: 24 },
-    ...(gstCol ? { 7: { halign: 'center' as const, cellWidth: 10 } } : {}),
-    [gstCol ? 8 : 7]: { halign: 'right' as const, fontStyle: 'bold' as const, cellWidth: 26 },
+    0: { halign: 'center' as const, cellWidth: 6 },
+    2: { cellWidth: 15 },
+    3: { halign: 'right' as const, cellWidth: 17 },
+    4: { halign: 'right' as const, cellWidth: 9 },
+    5: { halign: 'right' as const, cellWidth: 23 },
+    6: { halign: 'right' as const, cellWidth: 28 },
+    ...(gstCol ? { 7: { halign: 'center' as const, cellWidth: 9 } } : {}),
+    [gstCol ? 8 : 7]: { halign: 'right' as const, fontStyle: 'bold' as const, cellWidth: 31 },
   };
   autoTable(doc, {
     startY: y,
@@ -594,8 +628,8 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
       rs(it.line_total)
     ]),
     theme: 'grid',
-    styles: { font: MONO, fontSize: 6, textColor: INK, cellPadding: 1, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { font: MONO, fontSize: 6.5, fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
+    styles: { font: MONO, fontSize: INVOICE_FONT.item, textColor: INK, cellPadding: 0.8, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { font: MONO, fontSize: INVOICE_FONT.itemHead, fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
     columnStyles: itemColumnStyles,
   });
   y = tableEndY(doc) + 3;
@@ -631,7 +665,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
       [{ content: 'Outstanding Balance:', colSpan: span, styles: { halign: 'right' as const, fontStyle: 'bold' as const } }, { content: rs(outstanding), styles: { fontStyle: 'bold' as const } }],
     ],
     theme: 'grid',
-    styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: MONO, fontSize: INVOICE_FONT.totals, textColor: INK, cellPadding: 0.8, lineColor: LINE, lineWidth: 0.25 },
     columnStyles: itemColumnStyles,
   });
   y = tableEndY(doc) + 3;
@@ -642,7 +676,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     margin: { left: MARGIN, right: MARGIN },
     body: [[`Amount in Words: ${numberToWordsINR(invoice.grand_total)}`]],
     theme: 'grid',
-    styles: { font: SANS, fontSize: 7.5, fontStyle: 'bold', textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: SANS, fontSize: INVOICE_FONT.amountWords, fontStyle: 'bold', textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
   });
   y = tableEndY(doc) + 3;
 
@@ -656,7 +690,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
         margin: { left: MARGIN, right: MARGIN },
         body: [[{ content: `Notes: ${invoice.notes}`, styles: { fontStyle: 'italic' as const, halign: 'left' as const } }]],
         theme: 'grid',
-        styles: { font: SANS, fontSize: 7.5, textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
+        styles: { font: SANS, fontSize: INVOICE_FONT.note, textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
       });
       y = tableEndY(doc) + 3;
     }
@@ -673,8 +707,8 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
         ...(invoice.notes ? [[{ content: 'Notes', styles: { fontStyle: 'italic' as const } }, invoice.notes]] : []),
       ],
       theme: 'grid',
-      styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
-      headStyles: { fontStyle: 'bold', fontSize: 7, textColor: [255, 255, 255], fillColor: INK },
+      styles: { font: MONO, fontSize: INVOICE_FONT.bank, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
+      headStyles: { fontStyle: 'bold', fontSize: INVOICE_FONT.bankHead, textColor: [255, 255, 255], fillColor: INK },
       columnStyles: { 0: { cellWidth: 62 }, 1: { cellWidth: 'auto' } },
     });
     y = tableEndY(doc) + 3;
@@ -693,7 +727,7 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
         rs(p.amount)
       ]),
       theme: 'grid',
-      styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.5, lineColor: LINE, lineWidth: 0.25 },
+      styles: { font: MONO, fontSize: INVOICE_FONT.payments, textColor: INK, cellPadding: 1.5, lineColor: LINE, lineWidth: 0.25 },
       headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
       columnStyles: { 3: { halign: 'right', fontStyle: 'bold' } }
     });
@@ -706,14 +740,14 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     y = 16;
   }
   doc.setFont(SANS, 'normal');
-  doc.setFontSize(8);
+  doc.setFontSize(INVOICE_FONT.footer);
   doc.setTextColor(...MUTED);
   doc.text('This is a computer generated invoice requiring no physical signature.', MARGIN, y + 12);
   doc.text('Authorised Signatory', PAGE_W - MARGIN, y + 4, { align: 'right' });
   doc.setDrawColor(...FAINT);
   doc.setLineWidth(0.3);
   doc.line(PAGE_W - MARGIN - 55, y + 8, PAGE_W - MARGIN, y + 8);
-  doc.setFontSize(7.5);
+  doc.setFontSize(INVOICE_FONT.footerSub);
   doc.text(str(biz.business_name).substring(0, 40), PAGE_W - MARGIN, y + 12, { align: 'right' });
 
   if (!input.skipFooterStamp) {
@@ -775,7 +809,7 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
       ['Invoice Date:', fmtDate(invoice.invoice_date)],
       ['Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`]
     ]
-  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12 });
+  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: INVOICE_FONT.header });
 
   const guImg = (input.customerGujaratiName ?? '').trim()
     ? gujaratiInlineImage((input.customerGujaratiName ?? '').trim(), 8)

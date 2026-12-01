@@ -313,6 +313,14 @@ document (same drawer, x0=0). Layout locked by `tests/challan-pdf/` (jsdom: Guja
 tests assert Latin values only).
 All invoice/ledger PDFs are ASCII-only ("Rs. " for the rupee sign; the "≈" glyph is banned — it
 rendered as garbage in the WinAnsi core fonts, see `tests/invoice/invoicePcsRef.test.tsx`).
+Invoice print type scale: the A4 invoice paper was stepped up after client feedback that the printed
+type was too small — `INVOICE_FONT` in `pdfDocuments.ts` is the single source of sizes (letterhead
+scale 1.18 on the shared `businessHeader`, bill-to 8pt, item grid 7.5pt/8pt header, totals 8pt,
+amount-in-words 8.5pt, bank/payments 8pt, footer 9pt). The letterhead scale also applies to the
+invoice's challan ledger so the merged 'both' print carries one consistent letterhead; the challan
+booklet keeps its own tighter metrics (fixed 10-row pages). Item column widths are budgeted for the
+larger figures so a 16-character money run ("Rs. 11,22,000.00") never wraps. Contract + one-A4-page
+fit for a 10-line invoice: `tests/invoice/invoicePrintSize.test.ts`.
 The per-invoice challan ledger is locked by `tests/invoice-ledger/ledgerPdf.test.tsx`.
 Dependencies: M03, M06, M07, M16.
 
@@ -375,14 +383,19 @@ PRODUCTION launch only `app.sqlite`/`application.db`, so adopting one mode's fil
 block the other),
 `electron/database/index.ts` (initDatabase, health, integrity_check), `electron/database/migrate.ts` +
 `migrations/0001–0005`, `electron/database/schema/*`, `electron/services/transactionService.ts`
-(saveDiffTransaction single-SQLite-transaction, loadFullState), `electron/services/systemSeed.ts`
+(saveDiffTransaction single-SQLite-transaction upserts; applyChangesTransaction upserts + allow-listed
+row deletes in the same transaction, deletes-first so FK children leave before parents; loadFullState),
+`electron/services/systemSeed.ts`
 Behavior: money as REAL float; repositories map snake_case↔camelCase + JSON snapshot columns.
 Dependencies: none (leaf alongside M01). Depended on by: all persistence.
 
 ### M14 repositories-ipc
 Files: `electron/database/repositories/*` (tableMap, toDrizzleRow/fromDrizzleRow, fetchAll/upsert/deleteRow),
-`electron/ipc/handlers.ts` (36 channels: store lifecycle, domain upserts, invoices:transaction,
-business-settings/uoms validated routes, maintenance, files), `electron/preload.ts` (typed bridge),
+`electron/ipc/handlers.ts` (store lifecycle incl. `store:applyChanges` — one transactional channel for
+upserts plus explicit row deletes addressed by allow-listed SQL table name, so invoice/challan edit and
+delete never rely on the legacy `store:delete` camelCase/snake_case mismatch; domain upserts,
+invoices:transaction, business-settings/uoms validated routes, maintenance, files), `electron/preload.ts`
+(typed bridge),
 `electron/utils/validate.ts` (allow-listed entities, id shapes), `electron/utils/errors.ts` (AppDbError,
 no SQL leaks), `src/main.tsx` (bridge typings)
 Dependencies: M13. Depended on by: M09–M12, M15–M18.
@@ -433,14 +446,28 @@ active db file via the Database Structure view's dbFile label.
 Dependencies: M12, M13, M14.
 
 ### M18 state-store
-Files: `src/store/accountingStore.ts` (persist/electronStorage, v3 migrate, onRehydrate, resetToSeedData),
-`src/data/seedData.ts`, `src/types/database.ts`
+Files: `src/store/accountingStore.ts` (persist/electronStorage, v3 migrate, onRehydrate, resetToSeedData,
+persistChanges/applyChanges bridge for transactional upserts + row deletes), `src/data/seedData.ts`,
+`src/types/database.ts`
 Behavior: memory-first, fire-and-forget `persistChanges`; seed reset deletes non-seed rows (audit append-only).
+Document edit/delete actions: `updateInvoice` (number and FY frozen; DRAFT edits customer/date-in-same-FY/
+lines/charges/notes, FINALIZED edits notes+other charges only while no ACTIVE payment; challan-linked lines
+lock product/unit/qty and allow price/discount), `deleteInvoice` (DRAFT or unpaid FINALIZED; removes items/
+allocations/payments children and releases the number only when it was the LAST issued, older numbers leave
+a gap), `updateChallan` (date + per-line quantities only, refuses when billed or when a return's credit was
+applied), `deleteChallan` (unbilled only; removes customer movements, paired company CUSTOMER_DISPATCH/
+CUSTOMER_RETURN rows and the header, restoring stock; same last-number-only release). Audit actions
+`INVOICE_UPDATED/DELETED`, `CHALLAN_UPDATED/DELETED`.
 Dependencies: M01, M13, M14, M15.
 
 ### M19 ui-flows
 Files: `src/App.tsx`, all 13 views, print views, `src/components/common/*`, `src/index.css`, `index.html`
 Scope: navigation, modals, CustomerPicker keyboard/mouse flows, print parity, empty states.
+Document edit/delete UI: invoice `InvoiceActionsCell` menu + `InvoicePrintView` toolbar + global preview in
+`App.tsx` open `InvoiceEditModal`; delete confirms then calls `deleteInvoice`. Challan holdings rows in
+`CustomerInventoryView` expose Edit/Delete glyphs (header-backed documents only; delete hidden when BILLED
+or return credit consumed) wired to `ChallanEditModal` and `deleteChallan`. i18n keys live under
+`invoices.*`, `printBar.edit/delete`, `customerInventory.*Challan*` in `en.ts`/`gu.ts`.
 Dependencies: M18 + everything above.
 
 ### M20 audit-trail
@@ -452,7 +479,8 @@ Dependencies: M13, M14, M18.
 
 Existing test inventory (reuse, do not duplicate): `src/tests/testSuite.ts` (12 store invariants, folded into
 M03/M04/M05/M06/M20 calc coverage); `electron/database/__tests__/db.test.ts` (init/CRUD/constraints/tx/auth →
-M12/M13); `m1.test.ts` (parity/coverage/IPC/auth-iso/seed/migration/backup/VACUUM → M13/M14/M15/M16, 8 blocks);
+M12/M13); `tests/edit-delete/documentLifecycle.test.ts` (invoice/challan edit+delete, number freeze, last-number
+reuse vs older-number gap, stock restore, billed/paid refusals → M13/M14/M18/M19); `m1.test.ts` (parity/coverage/IPC/auth-iso/seed/migration/backup/VACUUM → M13/M14/M15/M16, 8 blocks);
 `m2.test.ts` (0003 dedupe, UOM seed, settings validation, UOM lifecycle, IPC parity → M10/M11); `desktop.test.ts`
 D-1…D-6 (caps/shell/files/legacy/offline → M15/M17; D-6 needs `dist/`). package.json has only `test:db`;
 m1/m2/desktop run via bare `tsx` (gap: no scripts — fixed in Phase 2).

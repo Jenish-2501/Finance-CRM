@@ -96,6 +96,10 @@ const api = {
     loadAll: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('store:loadAll'),
     persistChanges: (payload: Record<string, unknown[]>): Promise<boolean> =>
       ipcRenderer.invoke('store:persistChanges', payload),
+    applyChanges: (payload: {
+      upserts?: Record<string, unknown[]>;
+      deletes?: Array<{ table: string; id: string }>;
+    }): Promise<boolean> => ipcRenderer.invoke('store:applyChanges', payload),
   },
   business_settings: {
     upsert: (data: unknown): Promise<boolean> => ipcRenderer.invoke('business_settings:upsert', data),

@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { Repositories } from '../database/repositories/repositories.js';
 import { deleteRow } from '../database/repositories/mappers.js';
-import { saveDiffTransaction, loadFullState } from '../services/transactionService.js';
+import { saveDiffTransaction, loadFullState, applyChangesTransaction } from '../services/transactionService.js';
 import { migrateLocalStorageToSqlite } from '../services/migrationService.js';
 import { checkDatabaseHealth, checkDatabaseIntegrity } from '../database/index.js';
 import { getDatabaseStructure } from '../services/schemaService.js';
@@ -73,6 +73,14 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
   safeHandler('store:persistChanges', (payload: unknown) => {
     assertPersistPayload(payload);
     return saveDiffTransaction(payload);
+  });
+
+  // Atomic upserts + explicit row removals (edit/delete). Row removes are
+  // addressed by allow-listed SQL table name; the whole change set commits or
+  // rolls back together.
+  safeHandler('store:applyChanges', (payload: unknown) => {
+    if (!isRecord(payload)) throw new Error('VALIDATION_FAILED:payload must be an object');
+    return applyChangesTransaction(payload as { upserts?: Record<string, unknown[]>; deletes?: Array<{ table: string; id: string }> });
   });
 
   // ---- Explicit domain upserts (matches existing renderer calls) ----

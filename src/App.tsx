@@ -20,6 +20,7 @@ import { Modal } from './components/common/Modal';
 import { AppShell, ThemeProvider } from './components/ui';
 import { LanguageProvider } from './i18n';
 import { InvoicePrintView } from './components/invoice/InvoicePrintView';
+import { InvoiceEditModal } from './components/invoice/InvoiceEditModal';
 import { LoginView } from './views/LoginView';
 
 const AUTH_SESSION_KEY = 'acculedger-auth';
@@ -45,6 +46,7 @@ export default function App() {
   );
   const [selectedCustomerIdForBilling, setSelectedCustomerIdForBilling] = useState<string>('cust-1');
   const [selectedInvoiceIdForPreview, setSelectedInvoiceIdForPreview] = useState<string | null>(null);
+  const [editingInvoiceIdForPreview, setEditingInvoiceIdForPreview] = useState<string | null>(null);
   const [selectedInvoiceIdForPayment, setSelectedInvoiceIdForPayment] = useState<string | null>(null);
 
   const {
@@ -53,7 +55,8 @@ export default function App() {
     invoiceAllocations,
     invoicePayments,
     finalizeInvoice,
-    cancelInvoice
+    cancelInvoice,
+    deleteInvoice
   } = useAccountingStore();
 
   // Defensive default: any caller that still passes no role (legacy bundles,
@@ -221,11 +224,56 @@ export default function App() {
             onClose={() => setSelectedInvoiceIdForPreview(null)}
             onFinalize={() => finalizeInvoice(previewInvoice.id)}
             onCancel={(reason) => cancelInvoice(previewInvoice.id, reason)}
+            onEdit={
+              previewInvoice.status !== 'CANCELLED'
+                ? () => {
+                    setEditingInvoiceIdForPreview(previewInvoice.id);
+                    setSelectedInvoiceIdForPreview(null);
+                  }
+                : undefined
+            }
+            onDelete={
+              previewInvoice.status !== 'CANCELLED'
+                ? () => {
+                    if (!window.confirm(`Delete invoice #${previewInvoice.invoice_number}? This cannot be undone.`)) {
+                      return;
+                    }
+                    const result = deleteInvoice(previewInvoice.id);
+                    if (!result.success) {
+                      window.alert(result.error || 'The invoice could not be deleted.');
+                      return;
+                    }
+                    setSelectedInvoiceIdForPreview(null);
+                  }
+                : undefined
+            }
             onOpenPayment={() => {
               const id = previewInvoice.id;
               setSelectedInvoiceIdForPreview(null);
               handleOpenPaymentModal(id);
             }}
+          />
+        </Modal>
+      )}
+
+      {/* Invoice editor opened from the global preview modal. */}
+      {editingInvoiceIdForPreview && invoices[editingInvoiceIdForPreview] && (
+        <Modal
+          isOpen={Boolean(editingInvoiceIdForPreview)}
+          onClose={() => setEditingInvoiceIdForPreview(null)}
+          title={`Edit Invoice #${invoices[editingInvoiceIdForPreview].invoice_number}`}
+          subtitle={invoices[editingInvoiceIdForPreview].customer_snapshot.customer_name}
+          maxWidth="4xl"
+        >
+          <InvoiceEditModal
+            invoice={invoices[editingInvoiceIdForPreview]}
+            items={Object.values(invoiceItems).filter(
+              (i) => i.invoice_id === editingInvoiceIdForPreview
+            )}
+            allocations={Object.values(invoiceAllocations).filter(
+              (a) => a.invoice_id === editingInvoiceIdForPreview
+            )}
+            onClose={() => setEditingInvoiceIdForPreview(null)}
           />
         </Modal>
       )}

@@ -3,7 +3,7 @@ import { Invoice, InvoiceItem, InvoicePayment, InvoiceCustomerInventoryAllocatio
 import { useAccountingStore } from '../../store/accountingStore';
 import { buildInvoiceModeDoc, invoiceDocFilename, docToBase64, InvoiceDocMode } from '../../utils/invoiceDocs';
 import type jsPDF from 'jspdf';
-import { Printer, X, CheckCircle, Download } from 'lucide-react';
+import { Printer, X, CheckCircle, Download, Pencil, Trash2 } from 'lucide-react';
 import { Badge } from '../common/Badge';
 import { PdfPreview } from '../common/PdfPreview';
 import { Button, Toolbar } from '../ui';
@@ -21,6 +21,10 @@ interface InvoicePrintViewProps {
   onFinalize?: () => void;
   onCancel?: (reason: string) => void;
   onOpenPayment?: () => void;
+  /** Opens the invoice editor (number stays frozen). */
+  onEdit?: () => void;
+  /** Hard-deletes the invoice (parent confirms first). */
+  onDelete?: () => void;
 }
 
 export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
@@ -32,7 +36,9 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
   onClose,
   onFinalize,
   onCancel,
-  onOpenPayment
+  onOpenPayment,
+  onEdit,
+  onDelete
 }) => {
   const { t } = useT();
   const { customerInventoryMovements, uoms, getPieceWeightMapping, businessSettings, customers } = useAccountingStore();
@@ -120,6 +126,20 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
               }}
             >
               {t('printBar.cancelInvoice')}
+            </Button>
+          )}
+
+          {invoice.status !== 'CANCELLED' && onEdit && (
+            <Button variant="secondary" size="sm" onClick={onEdit}>
+              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+              {t('printBar.edit')}
+            </Button>
+          )}
+
+          {invoice.status !== 'CANCELLED' && onDelete && (
+            <Button variant="destructive-outline" size="sm" onClick={onDelete}>
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              {t('printBar.delete')}
             </Button>
           )}
 
