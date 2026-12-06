@@ -8,6 +8,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
+import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 import { Badge } from '../components/common/Badge';
 import { Alert, Button, Input, Label, PageHeader, SearchInput, Select, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
 import { useT } from '../i18n';
@@ -38,6 +39,8 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [isBulkOpen, setIsBulkOpen] = useState(false);
   const [bulkError, setBulkError] = useState('');
+  // Payment awaiting a reversal reason (window.prompt is unsupported in Electron).
+  const [cancelPaymentId, setCancelPaymentId] = useState<string | null>(null);
 
   // Bulk form state
   const [bulkCustomerId, setBulkCustomerId] = useState('');
@@ -174,9 +177,14 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   };
 
   const handleCancelPayment = (paymentId: string) => {
-    const reason = prompt(t('payments.reverseReason'));
-    if (reason) {
-      cancelInvoicePayment(paymentId, reason);
+    setCancelPaymentId(paymentId);
+  };
+
+  const confirmCancelPayment = (reason: string) => {
+    if (!cancelPaymentId) return;
+    const result = cancelInvoicePayment(cancelPaymentId, reason);
+    if (!result.success) {
+      window.alert(result.error || t('payments.errFailed'));
     }
   };
 
@@ -483,6 +491,15 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </div>
         </form>
       </Modal>
+
+      <ReasonPromptModal
+        isOpen={cancelPaymentId !== null}
+        title={t('payments.cancelTitle')}
+        prompt={t('payments.reverseReason')}
+        confirmLabel={t('payments.cancelConfirm')}
+        onClose={() => setCancelPaymentId(null)}
+        onConfirm={confirmCancelPayment}
+      />
     </div>
   );
 };

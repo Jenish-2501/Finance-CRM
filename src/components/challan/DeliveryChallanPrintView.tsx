@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useAccountingStore } from '../../store/accountingStore';
 import { roundCurrency, formatChallanDateDMY, formatChallanTimeHM } from '../../utils/calculations';
 import { buildChallanBookletPdf, docToBase64 } from '../../utils/pdfDocuments';
+import { printPdfDocument } from '../../utils/printDocument';
 import type jsPDF from 'jspdf';
 import { Printer, X, Download, RefreshCw } from 'lucide-react';
 import { Badge } from '../common/Badge';
@@ -131,20 +132,24 @@ export const DeliveryChallanPrintView: React.FC<DeliveryChallanPrintViewProps> =
     return 'Print failed — check the printer is online with paper loaded.';
   };
 
-  // Sends the preview's exact PDF bytes to the printer (hidden window in the
-  // main process renders the PDF itself — the paper matches the preview 1:1).
+  // Sends the preview's exact pages to the printer. The challan renders the
+  // same PDF to PNGs and prints those on a white A5 PORTRAIT sheet (two copies
+  // stacked) — see `rasterizePdfPages` and `buildPrintSheets`. Printing the PDF
+  // itself puts Chromium's PDF plugin in the print path, and on several Windows
+  // drivers that prints the plugin's dark surface instead of the challan — a
+  // blank sheet with a black band. If rasterising is unavailable we fall back
+  // to the PDF path unchanged.
   const sendPdfToPrinter = async (opts: {
     deviceName?: string;
     copies?: number;
     silent?: boolean;
   }): Promise<{ ok: boolean; error?: string } | null> => {
-    if (!window.electronAPI?.printing || !doc) return null;
-    return window.electronAPI.printing.printPdf({
-      pdfBase64: docToBase64(doc),
-      deviceName: opts.deviceName,
-      copies: opts.copies,
-      silent: opts.silent,
-    });
+    const printing = window.electronAPI?.printing;
+    if (!printing || !doc) return null;
+    // Challan booklet is an A5 landscape PDF with two copies side by side.
+    // Rotating the raster 90° prints both copies stacked on an A5 PORTRAIT
+    // sheet — the user's normal print setting, with no manual dialog tweaks.
+    return printPdfDocument(doc, { ...opts, rotate: true });
   };
 
   const handlePrint = async () => {

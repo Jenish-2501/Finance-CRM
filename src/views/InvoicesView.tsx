@@ -1,9 +1,11 @@
-import React, { Fragment, useState } from 'react';
+import React, { Fragment, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useAccountingStore } from '../store/accountingStore';
 import { Invoice, InvoiceStatus } from '../types/database';
 import { formatINR, formatBoxPcsQty, BoxPcsDisplay } from '../utils/calculations';
 import { buildInvoiceLedgerModel } from '../utils/invoiceLedger';
 import { buildInvoiceModeDoc, invoiceDocFilename, docToBase64, InvoiceDocMode } from '../utils/invoiceDocs';
+import { printPdfDocument } from '../utils/printDocument';
 import {
   Search,
   Eye,
@@ -38,51 +40,90 @@ function inlineQty(qty: number, unit: string, box: BoxPcsDisplay | null) {
 }
 
 // One row's action menu: document downloads/prints (challan ledger, tax
-// invoice, or both merged) plus the Collect shortcut. A fixed transparent
-// backdrop closes it on any outside click.
+// invoice, or both merged) plus edit/cancel/delete. The menu is portalled to
+// document.body and positioned from the button: rendering it inside the table
+// cell let the table's `overflow-x-auto` clip it, so it opened underneath the
+// table instead of in front of it.
 const InvoiceActionsCell: React.FC<{
   menuLabel: string;
   items: Array<{ key: string; label: string; icon: React.ReactNode; onClick: () => void }>;
 }> = ({ menuLabel, items }) => {
   const [open, setOpen] = useState(false);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [position, setPosition] = useState<{ top?: number; bottom?: number; right: number } | null>(null);
+
+  // Place below the button, flipping above it when there is no room below.
+  const place = () => {
+    const rect = buttonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const estimatedHeight = Math.min(items.length * 40 + 8, 360);
+    const roomBelow = window.innerHeight - rect.bottom;
+    const top = roomBelow >= estimatedHeight || roomBelow >= rect.top ? rect.bottom + 4 : undefined;
+    setPosition({
+      top,
+      bottom: top === undefined ? window.innerHeight - rect.top + 4 : undefined,
+      right: Math.max(8, window.innerWidth - rect.right)
+    });
+  };
+
+  // A page scroll or resize would leave a fixed menu floating away from its
+  // button — close it rather than showing it in the wrong place.
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setOpen(false);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [open]);
+
   return (
-    <div className="relative inline-block text-left">
+    <>
       <Button
+        ref={buttonRef}
         variant="secondary"
         size="icon"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          if (!open) place();
+          setOpen((v) => !v);
+        }}
         aria-label={menuLabel}
         aria-expanded={open}
         title={menuLabel}
       >
         <MoreVertical className="w-3.5 h-3.5" />
       </Button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-20" onClick={() => setOpen(false)} aria-hidden="true" />
-          <div
-            className="absolute right-0 z-30 mt-1 w-60 rounded-md border border-border bg-card shadow-lg py-1 text-xs"
-            role="menu"
-          >
-            {items.map((it) => (
-              <button
-                key={it.key}
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpen(false);
-                  it.onClick();
-                }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted transition-colors"
-              >
-                {it.icon}
-                <span>{it.label}</span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
+      {open && position &&
+        createPortal(
+          <>
+            <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} aria-hidden="true" />
+            <div
+              className="fixed z-50 w-60 max-h-[70vh] overflow-y-auto rounded-md border border-border bg-card shadow-lg py-1 text-xs"
+              style={{ top: position.top, bottom: position.bottom, right: position.right }}
+              role="menu"
+            >
+              {items.map((it) => (
+                <button
+                  key={it.key}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setOpen(false);
+                    it.onClick();
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-muted transition-colors"
+                >
+                  {it.icon}
+                  <span>{it.label}</span>
+                </button>
+              ))}
+            </div>
+          </>,
+          document.body
+        )}
+    </>
   );
 };
 
@@ -138,7 +179,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   };
 
   const handleCancel = (id: string, reason: string) => {
-    cancelInvoice(id, reason);
+    const result = cancelInvoice(id, reason);
+    if (!result.success) {
+      window.alert(result.error || t('invoices.errSave'));
+    }
   };
 
   const handleDelete = (inv: Invoice) => {
@@ -205,7 +249,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       window.print();
       return;
     }
-    await window.electronAPI.printing.printPdf({ pdfBase64: docToBase64(doc), silent: false });
+    // Same raster path as the preview toolbar and the delivery challan: print
+    // the PDF bytes themselves, not an HTML re-render of the screen.
+    const result = await printPdfDocument(doc, { silent: false });
+    if (result && !result.ok && result.error && result.error !== 'PRINT_FAILED') {
+      window.alert(`Print failed: ${result.error}`);
+    }
   };
 
   const menuItemsFor = (inv: Invoice, outstanding: number) => {
@@ -256,15 +305,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 setActiveInvoiceId(null);
                 setEditingInvoiceId(inv.id);
               }
-            },
-            {
-              key: 'delete',
-              label: t('invoices.delete'),
-              icon: <Trash2 className="w-3.5 h-3.5 text-destructive" aria-hidden="true" />,
-              onClick: () => handleDelete(inv)
             }
           ]
         : []),
+      {
+        key: 'delete',
+        label: t('invoices.delete'),
+        icon: <Trash2 className="w-3.5 h-3.5 text-destructive" aria-hidden="true" />,
+        onClick: () => handleDelete(inv)
+      },
       ...(inv.status === 'FINALIZED' && outstanding > 0 && onOpenPaymentModal
         ? [
             {
@@ -572,9 +621,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   }
                 : undefined
             }
-            onDelete={
-              activeInvoice.status !== 'CANCELLED' ? () => handleDelete(activeInvoice) : undefined
-            }
+            onDelete={() => handleDelete(activeInvoice)}
             onOpenPayment={
               onOpenPaymentModal
                 ? () => {

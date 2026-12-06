@@ -33,6 +33,7 @@ import {
 } from '../utils/validate.js';
 import { toAppError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
+import { buildPrintSheets, resolvePrintPaper } from '../utils/printPages.js';
 
 function safeHandler<T extends unknown[]>(channel: string, fn: (...args: T) => unknown): void {
   ipcMain.handle(channel, async (_event, ...args: T) => {
@@ -411,6 +412,143 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
       printWin?.destroy();
       try {
         fs.rmSync(tempFile, { force: true });
+      } catch {
+        // temp cleanup failure is harmless
+      }
+    }
+  });
+
+  // printing:printPages prints pre-rasterised document pages.
+  //
+  // The renderer renders the SAME PDF it previews and downloads to PNGs (see
+  // src/utils/pdfRaster.ts) and sends them here. Each page becomes one
+  // full-bleed image on a white sheet of the page's own size, and THAT html is
+  // printed — no PDF plugin in the path. `printing:printPdf` (below) prints a
+  // PDF by loading it in a hidden plugins-enabled window; on some Windows
+  // drivers that prints the viewer surface instead of the document, which came
+  // out as a blank sheet with a black band. A raster on white has no
+  // transparency groups, no fonts and no plugin for the driver to misread, so
+  // the paper matches the preview. Design is untouched: the pixels are the
+  // PDF's own.
+  safeHandler('printing:printPages', async (payload: unknown) => {
+    if (!isRecord(payload)) throw new Error('VALIDATION_FAILED:payload must be an object');
+    const { pages, deviceName, copies, silent, rotate } = payload as {
+      pages?: unknown;
+      deviceName?: unknown;
+      copies?: unknown;
+      silent?: unknown;
+      rotate?: unknown;
+    };
+    if (!Array.isArray(pages) || pages.length === 0 || pages.length > 40) {
+      throw new Error('VALIDATION_FAILED:pages must hold 1-40 sheets');
+    }
+    const sheets = pages.map((page, index) => {
+      if (!isRecord(page)) throw new Error(`VALIDATION_FAILED:pages[${index}] must be an object`);
+      const { dataUrl, widthMm, heightMm } = page as {
+        dataUrl?: unknown;
+        widthMm?: unknown;
+        heightMm?: unknown;
+      };
+      if (
+        typeof dataUrl !== 'string' ||
+        !/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(dataUrl) ||
+        dataUrl.length > 30_000_000
+      ) {
+        throw new Error(`VALIDATION_FAILED:pages[${index}].dataUrl invalid`);
+      }
+      const sizeOk = (v: unknown): v is number =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 20 && v <= 600;
+      if (!sizeOk(widthMm) || !sizeOk(heightMm)) {
+        throw new Error(`VALIDATION_FAILED:pages[${index}] size invalid`);
+      }
+      return { dataUrl, widthMm, heightMm };
+    });
+    if (deviceName !== undefined && (typeof deviceName !== 'string' || deviceName.length > 256)) {
+      throw new Error('VALIDATION_FAILED:deviceName invalid');
+    }
+    if (rotate !== undefined && typeof rotate !== 'boolean') {
+      throw new Error('VALIDATION_FAILED:rotate must be a boolean');
+    }
+    const nCopies = copies === undefined ? 1 : copies;
+    if (typeof nCopies !== 'number' || !Number.isInteger(nCopies) || nCopies < 1 || nCopies > 99) {
+      throw new Error('VALIDATION_FAILED:copies must be 1-99');
+    }
+
+    const win = getWindow();
+    if (!win) return { ok: false, error: 'NO_WINDOW' };
+    if (deviceName) {
+      try {
+        const printers = await win.webContents.getPrintersAsync();
+        if (!printers.some((p) => p.name === deviceName)) {
+          return { ok: false, error: 'PRINTER_NOT_FOUND' };
+        }
+      } catch {
+        logger.error('print.list_failed', {});
+        return { ok: false, error: 'PRINTER_LOOKUP_FAILED' };
+      }
+    }
+
+    const layout = buildPrintSheets(
+      sheets.map((page, index) => ({ ...page, src: `page-${index + 1}.png` })),
+      { rotate: rotate === true }
+    );
+    const paper = resolvePrintPaper(layout.sheetWidthMm, layout.sheetHeightMm);
+    const printDir = path.join(
+      app.getPath('temp'),
+      `acculedger-pages-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    );
+    let printWin: BrowserWindow | null = null;
+    try {
+      fs.mkdirSync(printDir, { recursive: true });
+      sheets.forEach((page, index) => {
+        const base64 = page.dataUrl.slice(page.dataUrl.indexOf(',') + 1);
+        fs.writeFileSync(path.join(printDir, `page-${index + 1}.png`), Buffer.from(base64, 'base64'));
+      });
+      fs.writeFileSync(path.join(printDir, 'index.html'), layout.html);
+
+      printWin = new BrowserWindow({
+        show: false,
+        webPreferences: { backgroundThrottling: false },
+      });
+      await printWin.loadFile(path.join(printDir, 'index.html'));
+      // Images are decoded before printing so a slow first page cannot print
+      // as an empty white sheet.
+      await printWin.webContents.executeJavaScript(
+        'Promise.all(Array.from(document.images).map((img) => img.decode().catch(() => undefined)))'
+      );
+
+      const ok = await new Promise<boolean>((resolve) => {
+        try {
+          printWin!.webContents.print(
+            {
+              silent: silent !== false,
+              deviceName: deviceName || undefined,
+              copies: nCopies,
+              // The sheet is exactly the page size; no driver margin may creep
+              // in and scale the design.
+              margins: { marginType: 'none' },
+              pageSize: paper.pageSize,
+              landscape: paper.landscape,
+              printBackground: true,
+            },
+            (success, failureReason) => {
+              if (!success) logger.error('print.pages_failed', { reason: String(failureReason) });
+              resolve(success);
+            }
+          );
+        } catch {
+          logger.error('print.pages_failed', {});
+          resolve(false);
+        }
+      });
+      return ok ? { ok: true } : { ok: false, error: 'PRINT_FAILED' };
+    } catch {
+      logger.error('print.pages_failed', { stage: 'prepare' });
+      return { ok: false, error: 'PRINT_FAILED' };
+    } finally {
+      printWin?.destroy();
+      try {
+        fs.rmSync(printDir, { recursive: true, force: true });
       } catch {
         // temp cleanup failure is harmless
       }

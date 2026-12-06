@@ -26,15 +26,19 @@ const sizeStyles: Record<ButtonSize, string> = {
   icon: 'p-1',
 };
 
-export const Button: React.FC<ButtonProps> = ({ variant = 'primary', size = 'md', className, type = 'button', ...rest }) => (
-  <button
-    type={type}
-    className={cn(
-      'inline-flex items-center justify-center gap-1.5 rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap',
-      variantStyles[variant],
-      sizeStyles[size],
-      className,
-    )}
-    {...rest}
-  />
+export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
+  ({ variant = 'primary', size = 'md', className, type = 'button', ...rest }, ref) => (
+    <button
+      ref={ref}
+      type={type}
+      className={cn(
+        'inline-flex items-center justify-center gap-1.5 rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap',
+        variantStyles[variant],
+        sizeStyles[size],
+        className,
+      )}
+      {...rest}
+    />
+  )
 );
+Button.displayName = 'Button';

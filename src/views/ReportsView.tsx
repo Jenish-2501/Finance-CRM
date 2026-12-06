@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { formatINR, roundCurrency } from '../utils/calculations';
-import { Download, X } from 'lucide-react';
+import { Download, Printer, X } from 'lucide-react';
 import { Button, CardHeader, Input, KpiCard, Label, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Well, Tabs } from '../components/ui';
 import { buildPartyPaymentReportPdf, docToBase64 } from '../utils/pdfDocuments';
+import { printPdfDocument } from '../utils/printDocument';
 import { buildPartyPaymentRows, inRange } from '../utils/partyPayments';
 import { buildGstr1Model, buildGstr1Csv } from '../utils/gstr1';
 import { useT } from '../i18n';
@@ -61,22 +62,40 @@ export const ReportsView: React.FC = () => {
   });
   const partyPeriodLabel = partyRanged ? `${dmy(partyFrom)} to ${dmy(partyTo)}` : '';
 
-  const handleDownloadPartyPaymentsPdf = () => {
-    const doc = buildPartyPaymentReportPdf({
+  const buildPartyPaymentsDoc = () =>
+    buildPartyPaymentReportPdf({
       business: businessSettings,
       logoDataUrl: businessSettings.logo_data ?? undefined,
       reportDate: new Date().toLocaleDateString('en-GB').replace(/\//g, '-'),
       ...(partyRanged ? { periodLabel: partyPeriodLabel } : {}),
       rows: partyRows
     });
-    const filename = partyRanged
-      ? `Party-Payment-Report-${partyFrom || 'start'}-to-${partyTo || 'end'}.pdf`
-      : `Party-Payment-Report-${new Date().toISOString().slice(0, 10)}.pdf`;
+
+  const partyPdfFilename = partyRanged
+    ? `Party-Payment-Report-${partyFrom || 'start'}-to-${partyTo || 'end'}.pdf`
+    : `Party-Payment-Report-${new Date().toISOString().slice(0, 10)}.pdf`;
+
+  const handleDownloadPartyPaymentsPdf = () => {
+    const doc = buildPartyPaymentsDoc();
     if (window.electronAPI?.files?.savePDFBytes) {
-      void window.electronAPI.files.savePDFBytes(filename, docToBase64(doc));
+      void window.electronAPI.files.savePDFBytes(partyPdfFilename, docToBase64(doc));
       return;
     }
-    doc.save(filename);
+    doc.save(partyPdfFilename);
+  };
+
+  // Prints the same PDF bytes as Download — the on-screen table is NOT what
+  // goes to the printer, so paper and the saved PDF can never disagree.
+  const handlePrintPartyPaymentsPdf = async () => {
+    const doc = buildPartyPaymentsDoc();
+    if (!window.electronAPI?.printing) {
+      window.print();
+      return;
+    }
+    const result = await printPdfDocument(doc, { silent: false });
+    if (result && !result.ok && result.error && result.error !== 'PRINT_FAILED') {
+      window.alert(`Print failed: ${result.error}`);
+    }
   };
 
   // GST / GSTR-1 — the same FINALIZED bills, filtered by invoice date, laid
@@ -158,10 +177,16 @@ export const ReportsView: React.FC = () => {
         actions={
           <>
             {activeReport === 'partyPayments' && (
-              <Button variant="primary" size="sm" onClick={handleDownloadPartyPaymentsPdf}>
-                <Download className="w-3.5 h-3.5" />
-                <span>{t('reports.partyDownloadPdf')}</span>
-              </Button>
+              <>
+                <Button variant="secondary" size="sm" onClick={() => void handlePrintPartyPaymentsPdf()}>
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>{t('reports.partyPrintPdf')}</span>
+                </Button>
+                <Button variant="primary" size="sm" onClick={handleDownloadPartyPaymentsPdf}>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t('reports.partyDownloadPdf')}</span>
+                </Button>
+              </>
             )}
             {activeReport === 'gst' && (
               <Button variant="primary" size="sm" onClick={handleDownloadGstr1Csv}>

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { getMovementBillingStatus, roundCurrency, convertQuantity, toDisplayWeight, formatINR, formatBoxPcs } from '../utils/calculations';
+import { getMovementBillingStatus, roundCurrency, convertQuantity, toDisplayWeight, formatINR, formatBoxPcs, kolkataCalendarDay } from '../utils/calculations';
 import {
   Truck,
   RotateCcw,
@@ -125,17 +125,28 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
   const [holdingsPageSize, setHoldingsPageSize] = useState(10);
   const [operationError, setOperationError] = useState('');
 
-  // Dispatch Form State
-  const [dispatchForm, setDispatchForm] = useState({
+  // Dispatch Form State — the form opens with ONE BLANK line: the admin picks
+  // the product and types the quantity. Nothing is preselected or prefilled.
+  interface DispatchLine {
+    productId: string;
+    unitId: string;
+    quantity: number | '';
+  }
+  const emptyDispatchLine = (): DispatchLine => ({
+    productId: '',
+    unitId: 'uom-pcs',
+    quantity: ''
+  });
+  const [dispatchForm, setDispatchForm] = useState<{
+    customerId: string;
+    referenceId: string;
+    date: string;
+    items: DispatchLine[];
+  }>({
     customerId: 'cust-1',
     referenceId: '',
-    items: [
-      {
-        productId: 'prod-1',
-        unitId: 'uom-pcs',
-        quantity: 50
-      }
-    ]
+    date: kolkataCalendarDay(new Date()),
+    items: [emptyDispatchLine()]
   });
 
   // Return Form State — multi-item, mirroring the dispatch form. Returns are
@@ -453,41 +464,24 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
   const allCustomerMovements = Object.values(customerInventoryMovements)
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
-  const handleOpenDispatch = (cId?: string, pId?: string) => {
+  const handleOpenDispatch = (cId?: string) => {
     setOperationError('');
-    const targetProd = pId ? products[pId] : allProducts[0];
     const targetCustomer = cId || effectiveCustomerId;
-    const targetProdId = targetProd?.id || 'prod-1';
     setDispatchForm({
       customerId: targetCustomer,
       referenceId: suggestNextDocumentNumber(targetCustomer, 'DISPATCH'),
-      items: [
-        {
-          productId: targetProdId,
-          unitId: entryUnitFor(targetProdId),
-          quantity: 50
-        }
-      ]
+      date: kolkataCalendarDay(new Date()),
+      items: [emptyDispatchLine()]
     });
     setIsDispatchModalOpen(true);
   };
 
   const handleAddDispatchItem = () => {
-    // Default the new line to the first product not already picked in
-    // another line, so the fresh row never starts as a duplicate.
-    const takenIds = new Set(dispatchForm.items.map((it) => it.productId));
-    const defaultProd = allProducts.find((p) => !takenIds.has(p.id)) ?? allProducts[0];
-    const defaultProdId = defaultProd?.id || 'prod-1';
+    // A fresh row is blank — the admin selects its product and enters a
+    // quantity. The option lists below stop the same product+unit repeating.
     setDispatchForm({
       ...dispatchForm,
-      items: [
-        ...dispatchForm.items,
-        {
-          productId: defaultProdId,
-          unitId: entryUnitFor(defaultProdId),
-          quantity: 20
-        }
-      ]
+      items: [...dispatchForm.items, emptyDispatchLine()]
     });
   };
 
@@ -575,10 +569,19 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
       setOperationError(t('customerInventory.errNoItems'));
       return;
     }
+    // No silent defaults: every row must have an explicitly chosen product and
+    // a typed quantity before a challan can be generated.
+    if (dispatchForm.items.some((it) => !it.productId || !(Number(it.quantity) > 0))) {
+      setOperationError(t('customerInventory.errDispatchLine'));
+      return;
+    }
 
     const res = dispatchBatchInventoryToCustomer({
       customerId: effectiveDispatchCustomerId,
       referenceId: dispatchForm.referenceId.trim(),
+      // The admin's chosen challan date drives the document, the stock
+      // movements and the printable challan alike.
+      movementDate: `${dispatchForm.date}T00:00:00.000Z`,
       items: dispatchForm.items.map((it) => ({
         productId: it.productId,
         // Box-packed lines trust the form's unit (the BOX/PCS dropdown);
@@ -1107,12 +1110,20 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
           )}
 
           {/* Consignee and Challan Header */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 bg-muted border border-border rounded-md">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 p-3 bg-muted border border-border rounded-md">
             <div className="sm:col-span-2">
               <Label className="mb-1">{t('customerInventory.consignee')}</Label>
               <CustomerPicker
                 value={effectiveDispatchCustomerId}
-                onChange={(id) => setDispatchForm({ ...dispatchForm, customerId: id })}
+                onChange={(id) => {
+                  // The number is auto-generated and read-only, so it must be
+                  // re-suggested whenever the consignee (and its series) changes.
+                  setDispatchForm({
+                    ...dispatchForm,
+                    customerId: id,
+                    referenceId: suggestNextDocumentNumber(id, 'DISPATCH')
+                  });
+                }}
                 customers={customers}
               />
             </div>
@@ -1128,6 +1139,18 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                 placeholder={t('customerInventory.challanNoPh')}
               />
               <p className="text-[10px] text-muted-foreground mt-0.5">{t('customerInventory.challanHint')}</p>
+            </div>
+
+            <div>
+              <Label className="mb-1">{t('customerInventory.challanDateLabel')}</Label>
+              <Input
+                type="date"
+                required
+                max={kolkataCalendarDay(new Date())}
+                value={dispatchForm.date}
+                onChange={(e) => setDispatchForm({ ...dispatchForm, date: e.target.value })}
+                className="w-full font-mono"
+              />
             </div>
           </div>
 
@@ -1208,6 +1231,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                         }}
                         className="w-full text-xs"
                       >
+                        <option value="">{t('customerInventory.selectProduct')}</option>
                         {allProducts
                           .filter((p) => p.id === item.productId || productHasFreeUnit(dispatchTakenKeys, p.id))
                           .map((p) => {
@@ -1276,13 +1300,12 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                       <Input
                         type="number"
                         min="1"
-                        required
                         value={item.quantity}
                         onChange={(e) => {
                           const newItems = [...dispatchForm.items];
                           newItems[idx] = {
                             ...newItems[idx],
-                            quantity: Number(e.target.value)
+                            quantity: e.target.value === '' ? '' : Number(e.target.value)
                           };
                           setDispatchForm({ ...dispatchForm, items: newItems });
                         }}

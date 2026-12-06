@@ -2,10 +2,12 @@ import React, { useState, useMemo } from 'react';
 import { Invoice, InvoiceItem, InvoicePayment, InvoiceCustomerInventoryAllocation } from '../../types/database';
 import { useAccountingStore } from '../../store/accountingStore';
 import { buildInvoiceModeDoc, invoiceDocFilename, docToBase64, InvoiceDocMode } from '../../utils/invoiceDocs';
+import { printPdfDocument } from '../../utils/printDocument';
 import type jsPDF from 'jspdf';
 import { Printer, X, CheckCircle, Download, Pencil, Trash2 } from 'lucide-react';
 import { Badge } from '../common/Badge';
 import { PdfPreview } from '../common/PdfPreview';
+import { ReasonPromptModal } from '../common/ReasonPromptModal';
 import { Button, Toolbar } from '../ui';
 import { useT } from '../../i18n';
 
@@ -57,6 +59,7 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
   );
 
   const [downloading, setDownloading] = useState(false);
+  const [cancelPromptOpen, setCancelPromptOpen] = useState(false);
   const handleDownloadPDF = async () => {
     const filename = invoiceDocFilename(invoice, mode);
     // Web fallback: direct jsPDF download. Electron: save dialog to chosen folder.
@@ -72,15 +75,20 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
     }
   };
 
-  // Prints the preview's exact PDF bytes (the main process renders the PDF
-  // itself in a hidden window — the paper matches the preview 1:1).
+  // Prints the preview's exact PDF bytes. The shared helper rasterises those
+  // bytes and prints the pages on white sheets, so the paper matches the PDF
+  // the Download button saves (no plugin-rendered viewer surface).
   // No desktop shell: system print of the embedded PDF page.
   const handlePrint = async () => {
     if (!window.electronAPI?.printing) {
       window.print();
       return;
     }
-    await window.electronAPI.printing.printPdf({ pdfBase64: docToBase64(doc), silent: false });
+    const result = await printPdfDocument(doc, { silent: false });
+    // A cancelled print dialog reports PRINT_FAILED — stay silent for that.
+    if (result && !result.ok && result.error && result.error !== 'PRINT_FAILED') {
+      window.alert(`Print failed: ${result.error}`);
+    }
   };
 
   const statusVariant = {
@@ -120,10 +128,7 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
             <Button
               variant="destructive-outline"
               size="sm"
-              onClick={() => {
-                const reason = prompt(t('printBar.cancelReason'));
-                if (reason) onCancel(reason);
-              }}
+              onClick={() => setCancelPromptOpen(true)}
             >
               {t('printBar.cancelInvoice')}
             </Button>
@@ -136,7 +141,7 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
             </Button>
           )}
 
-          {invoice.status !== 'CANCELLED' && onDelete && (
+          {onDelete && (
             <Button variant="destructive-outline" size="sm" onClick={onDelete}>
               <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
               {t('printBar.delete')}
@@ -169,6 +174,18 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
         doc={doc}
         ariaLabel={mode === 'ledger' ? `Challan ledger ${invoice.invoice_number}` : `Tax invoice ${invoice.invoice_number}`}
       />
+
+      {onCancel && (
+        <ReasonPromptModal
+          isOpen={cancelPromptOpen}
+          title={t('printBar.cancelInvoice')}
+          subtitle={`Invoice #${invoice.invoice_number}`}
+          prompt={t('printBar.cancelReason')}
+          confirmLabel={t('printBar.cancelInvoice')}
+          onClose={() => setCancelPromptOpen(false)}
+          onConfirm={onCancel}
+        />
+      )}
     </div>
   );
 };

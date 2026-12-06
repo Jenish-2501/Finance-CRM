@@ -1,4 +1,4 @@
-import React, { Fragment, useState } from 'react';
+import React, { Fragment, useEffect, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { formatINR, calculateInvoiceTotals, calculateLineItemFinancials, getFyForDate, getCustomerStateCode, kolkataCalendarDay } from '../utils/calculations';
 import {
@@ -13,6 +13,26 @@ import { PageHeader, Alert, Button, Card, Input, Label, TableShell, Table, THead
 import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
 import { QuantityCell } from '../components/common/QuantityCell';
 import { useT } from '../i18n';
+
+// Billing period survives switching tabs: saved locally on every change and
+// restored when the wizard mounts again.
+const BILLING_PERIOD_KEY = 'acculedger-billing-period';
+interface SavedBillingPeriod { from: string; to: string }
+const readSavedBillingPeriod = (): SavedBillingPeriod => {
+  const fallback: SavedBillingPeriod = { from: '2026-01-01', to: kolkataCalendarDay(new Date()) };
+  try {
+    const raw = window.localStorage.getItem(BILLING_PERIOD_KEY);
+    if (!raw) return fallback;
+    const saved = JSON.parse(raw) as Partial<SavedBillingPeriod>;
+    const isDay = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+    return {
+      from: isDay(saved.from) ? saved.from : fallback.from,
+      to: isDay(saved.to) ? saved.to : fallback.to
+    };
+  } catch {
+    return fallback;
+  }
+};
 
 interface BillingViewProps {
   initialCustomerId?: string;
@@ -43,8 +63,18 @@ export const BillingView: React.FC<BillingViewProps> = ({
   // Fall back to the first real customer when the incoming id is gone
   // (e.g. seed-only 'cust-1' in a live database).
   const effectiveCustomerId = firstCustomerId(customers, selectedCustomerId);
-  const [billingPeriodStart, setBillingPeriodStart] = useState('2026-01-01');
-  const [billingPeriodEnd, setBillingPeriodEnd] = useState(() => kolkataCalendarDay(new Date()));
+  const [billingPeriodStart, setBillingPeriodStart] = useState(() => readSavedBillingPeriod().from);
+  const [billingPeriodEnd, setBillingPeriodEnd] = useState(() => readSavedBillingPeriod().to);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        BILLING_PERIOD_KEY,
+        JSON.stringify({ from: billingPeriodStart, to: billingPeriodEnd })
+      );
+    } catch {
+      // Private browsing / storage disabled must not block billing.
+    }
+  }, [billingPeriodStart, billingPeriodEnd]);
   const [otherCharges, setOtherCharges] = useState(0);
   const [billingNotes, setBillingNotes] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(() => kolkataCalendarDay(new Date()));

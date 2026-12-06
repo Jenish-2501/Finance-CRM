@@ -2939,18 +2939,18 @@ export const useAccountingStore = create<AccountingState>()(
           return { success: false, error: 'Invoice is already cancelled.' };
         }
 
-        // Check if there are active payments against this invoice
-        const payments = Object.values(get().invoicePayments).filter(
+        // A cancelled invoice is void: any money recorded against it must stop
+        // counting as collected. Reverse the active payments in the same action
+        // so the customer's balance, ledger and payment reports drop the
+        // invoice AND its receipts together — no phantom credit left behind.
+        const activePayments = Object.values(get().invoicePayments).filter(
           (p) => p.invoice_id === invoiceId && p.status === 'ACTIVE'
         );
-        if (payments.length > 0) {
-          return {
-            success: false,
-            error: 'Cannot cancel invoice with active payments. Please cancel all payments first.'
-          };
+        const now = new Date().toISOString();
+        for (const payment of activePayments) {
+          get().cancelInvoicePayment(payment.id, `Invoice cancelled: ${reason}`);
         }
 
-        const now = new Date().toISOString();
         const updated: Invoice = {
           ...invoice,
           status: 'CANCELLED',
@@ -2966,7 +2966,8 @@ export const useAccountingStore = create<AccountingState>()(
 
         get().logAudit('INVOICE_CANCELLED', 'INVOICE', invoiceId, {
           invoiceNumber: invoice.invoice_number,
-          reason
+          reason,
+          cancelledPaymentIds: activePayments.map((p) => p.id)
         });
 
         return { success: true };
@@ -3225,12 +3226,6 @@ export const useAccountingStore = create<AccountingState>()(
         const state = get();
         const invoice = state.invoices[invoiceId];
         if (!invoice) return { success: false, error: 'Invoice not found.' };
-        if (invoice.status === 'CANCELLED') {
-          return {
-            success: false,
-            error: 'A cancelled invoice stays in the register as a record and cannot be deleted.'
-          };
-        }
 
         const items = Object.values(state.invoiceItems).filter((i) => i.invoice_id === invoiceId);
         const allocations = Object.values(state.invoiceAllocations).filter(
@@ -3239,10 +3234,14 @@ export const useAccountingStore = create<AccountingState>()(
         const payments = Object.values(state.invoicePayments).filter(
           (p) => p.invoice_id === invoiceId
         );
-        if (payments.some((p) => p.status === 'ACTIVE')) {
+        // A live invoice with money recorded must be cancelled first — the
+        // cancel action reverses those payments, so the customer balance and
+        // reports adjust before the record is removed. A cancelled invoice is
+        // already void and can be deleted with its (cancelled) payments.
+        if (invoice.status !== 'CANCELLED' && payments.some((p) => p.status === 'ACTIVE')) {
           return {
             success: false,
-            error: `Invoice #${invoice.invoice_number} has payments recorded. Cancel the payments first, then delete the invoice.`
+            error: `Invoice #${invoice.invoice_number} has payments recorded. Cancel the invoice first, then delete it.`
           };
         }
 

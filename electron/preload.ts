@@ -190,6 +190,19 @@ const api = {
       ok: boolean;
       error?: string;
     }> => ipcRenderer.invoke('printing:printPdf', opts),
+    // Prints pre-rasterised document pages: one full-bleed image per sheet on
+    // a white page of the page's own size (A5 landscape for challans). Keeps
+    // the PDF plugin out of the print path.
+    printPages: (opts: {
+      pages: Array<{ dataUrl: string; widthMm: number; heightMm: number }>;
+      deviceName?: string;
+      copies?: number;
+      silent?: boolean;
+      rotate?: boolean;
+    }): Promise<{
+      ok: boolean;
+      error?: string;
+    }> => ipcRenderer.invoke('printing:printPages', opts),
   },
 };
 

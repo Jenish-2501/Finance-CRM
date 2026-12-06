@@ -71,7 +71,8 @@ Public functions:
   `boxPcs {pcsPerBox, boxUnitCode, pcsUnitCode}` so screens split 50.15 BOX into "50 BOX" + "3 PCS"
   for display (`boxPcsQuantityLines`) without touching the quantity or money math
 - store: create (snapshot customer/business/bank JSON + per-FY plain invoice_number + allocations),
-  finalize DRAFT→FINALIZED, cancel (blocked if active payments exist)
+  finalize DRAFT→FINALIZED, cancel (reverses ACTIVE payments in the same action, so a paid bill can be
+  voided and later deleted without leaving a phantom credit on the customer)
 - `createInvoiceFromPeriod({customerId, periodStart, periodEnd, ...})` — nets the window's challans
   (plus unattached pre-period leftovers as brought-forward), refuses when nothing is billable or a
   price is missing, and links BOTH delivery and return movements via `invoice_allocations` (positive
@@ -101,7 +102,9 @@ billed). One challan shapes ONE invoice (attached movements are excluded from la
 reported in `excluded`); returns beyond the available deliveries stay UNATTACHED and carry forward
 implicitly (negative brought-forward nets against a later period's deliveries — the arithmetic
 closes across periods). Zero-net products stay off the invoice. The Billing view is a period wizard:
-customer + from/to + invoice date + finalize toggle, live challan table and per-product net summary
+customer + from/to + invoice date + finalize toggle (the chosen from/to range is saved in
+`localStorage` under `acculedger-billing-period` and restored on every return to the wizard), live
+challan table and per-product net summary
 whose quantity cells split mixed box quantities for display ("50 BOX" on one line, "3 PCS" on the next
 — `boxPcsQuantityLines`) while storing/billing 50.15 BOX at the BOX rate.
 The Invoices table's action menu offers View / Download Ledger·Invoice·Both / Print Ledger·Invoice·Both
@@ -154,7 +157,8 @@ Public functions:
   (single-invoice store action, with return-credit consumption) stays for legacy data and tests —
   no UI reaches it since v21, so return credit has no spending path in the UI (returns have been
   quantity-only since period billing anyway). Tests in `tests/payments-bulk/`.
-- cancel: ACTIVE→CANCELLED with reason appended to notes (no hard delete)
+- cancel: ACTIVE→CANCELLED with reason appended to notes (no hard delete). `cancelInvoice` calls this for
+  every ACTIVE payment on the voided bill, so the customer balance/ledger/reports drop the receipts with it.
 Methods: CASH/BANK_TRANSFER/UPI/CHEQUE/OTHER. No refunds/credit-notes/advance payments (gap G2).
 Dependencies: M01, M03, M04. Depended on by: M07.
 
@@ -174,7 +178,11 @@ delivered − returned, aggregate across duplicate lines); explicit `invoice_all
 (no `is_billed` flags). Challan form line uniqueness is per product+UNIT for box-packed products
 (same product may appear as BOX and as loose PCS, never twice in the same unit; unit toggles of a
 claimed unit are disabled with `unitTakenOther`); availability/held previews subtract sibling
-same-product lines (`CustomerInventoryView`).
+same-product lines (`CustomerInventoryView`). Challan creation form: the header has a required
+Challan Date (today in Kolkata by default, no future dates) passed as `movementDate` to
+`dispatchBatchInventoryToCustomer`, so the document, both stock ledgers and the printable challan
+share it; every new line starts with NO product and NO quantity — the admin chooses both, and
+submit refuses any line missing either. Tests in `tests/customer-inventory/challanCreateForm.test.tsx`.
 Dispatch documents (v9): one shared plain sequence for challans + returns — number lives ONCE in
 `dispatch_documents` (UNIQUE per customer + type), movements carry `document_id`, creation is
 header-atomic with counter advance and per-customer+type duplicate rejection; challan print groups
@@ -258,7 +266,12 @@ that shaped the net from `invoice_allocations` — brought-forward rows flagged,
 delivered/returned/net summary tied to the money), 'both' = ONE merged document
 (`buildInvoiceWithLedgerPdf`: ledger pages first, invoice appended via `buildInvoicePdf`'s
 `reuseDoc`/`skipFooterStamp`, single footer/watermark). The Invoices table's Download/Print
-Ledger·Invoice·Both actions and the preview modal all emit the same bytes.
+Ledger·Invoice·Both actions and the preview modal all emit the same bytes. On paper the party name
+is always ENGLISH on both the invoice and the ledger (the Gujarati nickname is reserved for the
+delivery challan booklet); neither document prints an Invoice Date line — the period and number
+identify it. The ledger's challan item table uses compact vertical cell padding so more challan
+entries fit on one page. Tests in `tests/billing/periodPersistence.test.tsx` and
+`tests/invoice-ledger/`.
 Ledger reading rules (mirror the Billing screen's challan table): rows of the SAME challan share one
 merged Date / Challan No. / Type cell (autoTable rowSpan — sibling rows provide only product, qty,
 unit, weight), and RETURN rows lead every number with `-` (qty in the movement unit, its KG
@@ -310,7 +323,10 @@ line after the label). Printing uses `buildChallanBookletPdf`: an A5 LANDSCAPE s
 lockstep, 10 rows/page), dashed cut line at x=105, footers labelled CUSTOMER COPY / OFFICE COPY,
 per-column watermarks (`drawWatermark` x0). `buildChallanPdf` remains the single-copy A6 (105×148)
 document (same drawer, x0=0). Layout locked by `tests/challan-pdf/` (jsdom: Gujarati images absent —
-tests assert Latin values only).
+tests assert Latin values only). On paper the booklet is printed as a 300 DPI raster of that exact PDF
+(see M16 `printing:printPages`): same design, but the raster is rotated 90° and printed as named A5
+**portrait** (148 × 210 mm) with both copies stacked, so the driver prints the challan instead of the
+PDF viewer surface and only one A5 sheet is used.
 All invoice/ledger PDFs are ASCII-only ("Rs. " for the rupee sign; the "≈" glyph is banned — it
 rendered as garbage in the WinAnsi core fonts, see `tests/invoice/invoicePcsRef.test.tsx`).
 Invoice print type scale: the A4 invoice paper was stepped up after client feedback that the printed
@@ -322,6 +338,13 @@ booklet keeps its own tighter metrics (fixed 10-row pages). Item column widths a
 larger figures so a 16-character money run ("Rs. 11,22,000.00") never wraps. Contract + one-A4-page
 fit for a 10-line invoice: `tests/invoice/invoicePrintSize.test.ts`.
 The per-invoice challan ledger is locked by `tests/invoice-ledger/ledgerPdf.test.tsx`.
+Shared print scale for the remaining customer prints: `PRINT_FONT` (header 1.18, body/label/meta/note
+8.5pt) in `pdfDocuments.ts` drives the invoice's challan ledger, the standalone movement ledger and the
+party payment report, so every customer-facing A4 print matches the invoice's enlarged type. The
+delivery challan booklet is deliberately excluded — it keeps its fixed A5 page-fit metrics. Table
+column widths were re-budgeted (measured with jsPDF `getTextWidth`) so a 16-character money run stays
+on one line. Contract: `tests/print/printFontScale.test.ts` plus the ledger assertion in
+`tests/invoice-ledger/ledgerPdf.test.tsx`; challan geometry stays locked by `tests/challan-pdf/`.
 Dependencies: M03, M06, M07, M16.
 
 ### M09 customers
@@ -412,12 +435,34 @@ Files: `electron/services/backupService.ts` (VACUUM INTO + retention), `electron
 (getDatabaseStructure — PRAGMA introspection, no row data), files:saveCSV/savePDFBytes handlers,
 `src/views/DatabaseStructureView.tsx`
 Printing (added later, same module): `printers:list` (OS printer list via `getPrintersAsync`) +
-`printing:printPage` (legacy whole-page print) and `printing:printPdf` (prints the exact PDF bytes
+`printing:printPage` (legacy whole-page print), `printing:printPdf` (prints the exact PDF bytes
 the preview shows — writes a temp file, loads it in a hidden plugins-enabled `BrowserWindow`, then
 `webContents.print`: silent to a chosen printer with copies 1–99, or OS dialog; envelope results)
 in `electron/ipc/handlers.ts` + `preload.ts`; picker UI in `DeliveryChallanPrintView`
 (printer dropdown, remembered choice, copies, direct/system paths) and `InvoicePrintView`.
 Document print output is now byte-identical to the on-screen preview and the downloaded file.
+
+All document printing now goes through `printing:printPages`: loading a PDF in a hidden
+plugins-enabled window and calling `webContents.print` on it printed the PDF *viewer* surface on
+several Windows drivers (a blank sheet with one black band) even though `printToPDF` of the same window
+was correct. Every print button (delivery challan, invoice/challan preview, invoice row actions and
+the party-payment report) therefore rasterises its own PDF pages to PNGs at 300 DPI on an opaque white
+canvas (`src/utils/pdfRaster.ts`, pdf.js, lazily imported) via the shared `src/utils/printDocument.ts`
+helper, and prints one full-bleed image per sheet from a plain white HTML page
+(`electron/utils/printPages.ts`, `buildPrintSheets`): `@page` and `webContents.print` both use the
+page's own size with `marginType: 'none'`, and named paper formats (`resolvePrintPaper`) are used so
+Windows drivers pick the right tray instead of a custom micron size. Invoices/reports keep their
+natural A4 portrait; the challan booklet's A5 landscape PDF (two copies side by side) is printed with
+`rotate: true`: `buildPrintSheets` swaps the sheet to **148 x 210 mm A5 portrait** and rotates the same
+raster 90°, so the two copies are stacked on one portrait sheet — the setting users previously had to
+apply by hand in the PDF viewer. The pixels are the PDF's own — the same bytes Preview shows and
+Download saves — so there is no HTML re-render and no download-then-print double work. Pagination is
+`break-before` on every sheet after the first, which cannot leave a trailing blank page. If
+rasterisation is unavailable the helper falls back to `printing:printPdf` unchanged (without rotation);
+with no desktop bridge the browser falls back to `window.print()`. Tests: `tests/print/printPages.test.ts`
+(paper mapping, portrait rotation, sheet HTML, pagination), `tests/print/pdfRaster.test.ts` (pt→mm page
+geometry: 595.28 x 419.53 pt = 210 x 148 mm) and `tests/print/printDocument.test.ts` (raster path, PDF
+fallback, no-bridge case).
 Backup download UI + restore-with-override UI: App Settings tab (`src/views/AppSettingsView.tsx`,
 tests in `tests/app-settings/`) driving `maintenance:exportBackup` — VACUUM snapshot + owner-chosen
 save location for periodic full (data + structure) backups — and `maintenance:restoreBackup`
@@ -452,19 +497,23 @@ persistChanges/applyChanges bridge for transactional upserts + row deletes), `sr
 Behavior: memory-first, fire-and-forget `persistChanges`; seed reset deletes non-seed rows (audit append-only).
 Document edit/delete actions: `updateInvoice` (number and FY frozen; DRAFT edits customer/date-in-same-FY/
 lines/charges/notes, FINALIZED edits notes+other charges only while no ACTIVE payment; challan-linked lines
-lock product/unit/qty and allow price/discount), `deleteInvoice` (DRAFT or unpaid FINALIZED; removes items/
-allocations/payments children and releases the number only when it was the LAST issued, older numbers leave
-a gap), `updateChallan` (date + per-line quantities only, refuses when billed or when a return's credit was
-applied), `deleteChallan` (unbilled only; removes customer movements, paired company CUSTOMER_DISPATCH/
-CUSTOMER_RETURN rows and the header, restoring stock; same last-number-only release). Audit actions
-`INVOICE_UPDATED/DELETED`, `CHALLAN_UPDATED/DELETED`.
+lock product/unit/qty and allow price/discount), `deleteInvoice` (DRAFT, unpaid FINALIZED, or a CANCELLED
+invoice; a FINALIZED invoice with ACTIVE payments must be cancelled first — cancel reverses those receipts
+— then it removes items/allocations/payments children and releases the number only when it was the LAST
+issued, older numbers leave a gap), `updateChallan` (date + per-line quantities only, refuses when billed or
+when a return's credit was applied), `deleteChallan` (unbilled only; removes customer movements, paired
+company CUSTOMER_DISPATCH/CUSTOMER_RETURN rows and the header, restoring stock; same last-number-only
+release).
+Audit actions `INVOICE_UPDATED/DELETED`, `INVOICE_CANCELLED` (lists the reversed payment ids),
+`CHALLAN_UPDATED/DELETED`.
 Dependencies: M01, M13, M14, M15.
 
 ### M19 ui-flows
 Files: `src/App.tsx`, all 13 views, print views, `src/components/common/*`, `src/index.css`, `index.html`
 Scope: navigation, modals, CustomerPicker keyboard/mouse flows, print parity, empty states.
 Document edit/delete UI: invoice `InvoiceActionsCell` menu + `InvoicePrintView` toolbar + global preview in
-`App.tsx` open `InvoiceEditModal`; delete confirms then calls `deleteInvoice`. Challan holdings rows in
+`App.tsx` open `InvoiceEditModal`; delete confirms then calls `deleteInvoice` and stays available on
+CANCELLED invoices (the supported paid-bill flow is Cancel → Delete). Challan holdings rows in
 `CustomerInventoryView` expose Edit/Delete glyphs (header-backed documents only; delete hidden when BILLED
 or return credit consumed) wired to `ChallanEditModal` and `deleteChallan`. i18n keys live under
 `invoices.*`, `printBar.edit/delete`, `customerInventory.*Challan*` in `en.ts`/`gu.ts`.

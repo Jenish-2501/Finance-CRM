@@ -223,7 +223,12 @@ export default function App() {
             allocations={previewAllocations}
             onClose={() => setSelectedInvoiceIdForPreview(null)}
             onFinalize={() => finalizeInvoice(previewInvoice.id)}
-            onCancel={(reason) => cancelInvoice(previewInvoice.id, reason)}
+            onCancel={(reason) => {
+              const result = cancelInvoice(previewInvoice.id, reason);
+              if (!result.success) {
+                window.alert(result.error || 'The invoice could not be cancelled.');
+              }
+            }}
             onEdit={
               previewInvoice.status !== 'CANCELLED'
                 ? () => {
@@ -232,21 +237,17 @@ export default function App() {
                   }
                 : undefined
             }
-            onDelete={
-              previewInvoice.status !== 'CANCELLED'
-                ? () => {
-                    if (!window.confirm(`Delete invoice #${previewInvoice.invoice_number}? This cannot be undone.`)) {
-                      return;
-                    }
-                    const result = deleteInvoice(previewInvoice.id);
-                    if (!result.success) {
-                      window.alert(result.error || 'The invoice could not be deleted.');
-                      return;
-                    }
-                    setSelectedInvoiceIdForPreview(null);
-                  }
-                : undefined
-            }
+            onDelete={() => {
+              if (!window.confirm(`Delete invoice #${previewInvoice.invoice_number}? This cannot be undone.`)) {
+                return;
+              }
+              const result = deleteInvoice(previewInvoice.id);
+              if (!result.success) {
+                window.alert(result.error || 'The invoice could not be deleted.');
+                return;
+              }
+              setSelectedInvoiceIdForPreview(null);
+            }}
             onOpenPayment={() => {
               const id = previewInvoice.id;
               setSelectedInvoiceIdForPreview(null);

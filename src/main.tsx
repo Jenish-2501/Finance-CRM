@@ -174,6 +174,16 @@ declare global {
           ok: boolean;
           error?: string;
         }>;
+        printPages: (opts: {
+          pages: Array<{ dataUrl: string; widthMm: number; heightMm: number }>;
+          deviceName?: string;
+          copies?: number;
+          silent?: boolean;
+          rotate?: boolean;
+        }) => Promise<{
+          ok: boolean;
+          error?: string;
+        }>;
       };
     };
   }

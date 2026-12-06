@@ -79,9 +79,9 @@ function stampFooter(
   }
 }
 
-function sectionLabel(doc: jsPDF, text: string, y: number, margin: number = MARGIN) {
+function sectionLabel(doc: jsPDF, text: string, y: number, margin: number = MARGIN, fontSize: number = 8) {
   doc.setFont(MONO, 'bold');
-  doc.setFontSize(8);
+  doc.setFontSize(fontSize);
   doc.setTextColor(...MUTED);
   doc.text(text.toUpperCase(), margin, y);
   return y + 5;
@@ -97,10 +97,11 @@ function sectionCustomerLine(
   y: number,
   name: string,
   meta: string,
-  guImg: GujaratiInlineImage | null
+  guImg: GujaratiInlineImage | null,
+  fontSize: number = 8
 ): number {
   doc.setFont(MONO, 'bold');
-  doc.setFontSize(8);
+  doc.setFontSize(fontSize);
   doc.setTextColor(...MUTED);
   if (!guImg) {
     doc.text(`Customer: ${str(name).substring(0, 50)}  |  ${str(meta).substring(0, 60)}`.toUpperCase(), MARGIN, y);
@@ -109,8 +110,8 @@ function sectionCustomerLine(
   const label = 'CUSTOMER: ';
   doc.text(label, MARGIN, y);
   let cx = MARGIN + doc.getTextWidth(label);
-  const lineH = pdfLineHeight(8);
-  const lineTop = y - ((8 * 25.4) / 72);
+  const lineH = pdfLineHeight(fontSize);
+  const lineTop = y - ((fontSize * 25.4) / 72);
   doc.addImage(guImg.dataUrl, 'PNG', cx, lineTop + (lineH - guImg.h) / 2, guImg.w, guImg.h);
   cx += guImg.w + 2;
   doc.text(`  |  ${str(meta).substring(0, 60)}`.toUpperCase(), cx, y);
@@ -478,6 +479,21 @@ export const INVOICE_FONT = {
   footerSub: 8.5
 } as const;
 
+/**
+ * Enlarged type for the remaining customer-facing A4 prints — the challan
+ * ledger, movement ledger and party payment report. The invoice keeps its own
+ * INVOICE_FONT (same header scale); the delivery challan booklet is a fixed A5
+ * layout with its own page-fit metrics and is deliberately left untouched.
+ */
+export const PRINT_FONT = {
+  /** Multiplier on the shared A4 letterhead — matches INVOICE_FONT.header. */
+  header: 1.18,
+  body: 8.5,
+  label: 8.5,
+  meta: 8.5,
+  note: 8.5
+} as const;
+
 export interface InvoicePdfInput {
   invoice: Invoice;
   /** Invoice lines; `gramsPerPiece` (attached by buildInvoiceModeDoc when the
@@ -547,7 +563,6 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     stamp: isCash ? 'CASH MEMO' : 'TAX INVOICE',
     metaRight: [
       [isCash ? 'Memo No:' : 'Invoice No:', str(invoice.invoice_number)],
-      ['Date:', fmtDate(invoice.invoice_date)],
       ['Billing Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`],
       ...(isCash
         ? []
@@ -562,11 +577,9 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   // GONE from the paper for BOTH document types — challan links live on the
   // challan ledger, which remains the per-invoice audit surface.
   const custAddr = `${str(cust.address, '')} ${str(cust.city, '')}, ${str(cust.state, '')} - ${str(cust.postal_code, '')}`.trim();
-  // Gujarati nickname REPLACES the English name inline (same line, same
-  // size): the first cell line holds a same-height placeholder and the
-  // shaped image is drawn over it. Falls back to English when absent.
-  const invGu = (input.customerGujaratiName ?? cust.gujarati_name ?? '').trim();
-  const invGuImg = invGu ? gujaratiInlineImage(invGu, INVOICE_FONT.billTo) : null;
+  // Party name ALWAYS prints in English on the invoice. The frozen Gujarati
+  // nickname stays in the snapshot for the challan/booklet, which has its own
+  // bilingual requirement, but the tax invoice's bill-to block is English.
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
@@ -574,18 +587,12 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     body: [[
       // CASH_MEMO: customer GSTIN/PAN never prints on a cash memo.
       isCash
-        ? `${invGuImg ? GU_NAME_PLACEHOLDER : str(cust.customer_name)}\n${custAddr}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`
-        : `${invGuImg ? GU_NAME_PLACEHOLDER : str(cust.customer_name)}\n${custAddr}\nGSTIN: ${str(cust.gst_number, 'N/A / Unregistered')}  |  PAN: ${str(cust.pan, 'N/A')}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`,
+        ? `${str(cust.customer_name)}\n${custAddr}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`
+        : `${str(cust.customer_name)}\n${custAddr}\nGSTIN: ${str(cust.gst_number, 'N/A / Unregistered')}  |  PAN: ${str(cust.pan, 'N/A')}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`,
     ]],
     theme: 'grid',
     styles: { font: SANS, fontSize: INVOICE_FONT.billTo, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', fontSize: INVOICE_FONT.billToHead, textColor: [255, 255, 255], fillColor: INK },
-    didDrawCell: (d) => {
-      if (!invGuImg || d.section !== 'body' || d.row.index !== 0 || d.column.index !== 0) return;
-      const lineH = pdfLineHeight(INVOICE_FONT.billTo);
-      const top = d.cell.y + 1.6;
-      doc.addImage(invGuImg.dataUrl, 'PNG', d.cell.x + 1.6, top + (lineH - invGuImg.h) / 2, invGuImg.w, invGuImg.h);
-    },
   });
   y = tableEndY(doc) + 3;
 
@@ -806,17 +813,15 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
     stamp: 'CHALLAN LEDGER',
     metaRight: [
       [isCash ? 'Memo No:' : 'Invoice No:', str(invoice.invoice_number)],
-      ['Invoice Date:', fmtDate(invoice.invoice_date)],
       ['Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`]
     ]
   }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: INVOICE_FONT.header });
 
-  const guImg = (input.customerGujaratiName ?? '').trim()
-    ? gujaratiInlineImage((input.customerGujaratiName ?? '').trim(), 8)
-    : null;
-  y = sectionCustomerLine(doc, y, model.customerName, str(input.customerMeta, ''), guImg);
+  // Party name on the ledger prints in English — the Gujarati nickname is
+  // reserved for the delivery challan booklet.
+  y = sectionCustomerLine(doc, y, model.customerName, str(input.customerMeta, ''), null, PRINT_FONT.label);
   doc.setFont(SANS, 'normal');
-  doc.setFontSize(7.5);
+  doc.setFontSize(PRINT_FONT.meta);
   doc.setTextColor(...MUTED);
   y += 1;
 
@@ -895,15 +900,15 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
       ? challanBody
       : [['', '', '', 'No challan movements linked to this invoice', '', '', '']],
     theme: 'grid',
-    styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: { top: 0.7, right: 1.2, bottom: 0.7, left: 1.2 }, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
     columnStyles: {
       0: { cellWidth: 22 },
-      1: { cellWidth: 28 },
-      2: { cellWidth: 20 },
+      1: { cellWidth: 26 },
+      2: { cellWidth: 19 },
       4: { halign: 'right', fontStyle: 'bold' },
-      5: { cellWidth: 14 },
-      6: { halign: 'right' }
+      5: { cellWidth: 12 },
+      6: { cellWidth: 24, halign: 'right' }
     }
   });
   y = tableEndY(doc) + 6;
@@ -911,7 +916,7 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   // Billing summary — per invoice line: net quantity ties to the money.
   // Cash memos drop the GST word "Taxable Value" for plain "Amount" — the
   // whole line value is the amount, nothing is extracted for tax.
-  y = sectionLabel(doc, 'Net Quantity Billed (Delivery - Return)', y);
+  y = sectionLabel(doc, 'Net Quantity Billed (Delivery - Return)', y, MARGIN, PRINT_FONT.label);
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
@@ -930,15 +935,17 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
       { content: rs(model.totalTaxable), styles: { fontStyle: 'bold', fillColor: WASH } }
     ]],
     theme: 'grid',
-    styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
     footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
     columnStyles: {
-      1: { halign: 'right' },
-      2: { halign: 'right' },
-      3: { halign: 'right', fontStyle: 'bold' },
-      5: { halign: 'right' },
-      6: { halign: 'right' }
+      0: { cellWidth: 50 },
+      1: { cellWidth: 18, halign: 'right' },
+      2: { cellWidth: 18, halign: 'right' },
+      3: { cellWidth: 18, halign: 'right', fontStyle: 'bold' },
+      4: { cellWidth: 12 },
+      5: { cellWidth: 26, halign: 'right' },
+      6: { cellWidth: 40, halign: 'right' }
     }
   });
   y = tableEndY(doc) + 4;
@@ -965,7 +972,7 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
       [{ content: 'Grand Total:', colSpan: 4, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } }, { content: rs(invoice.grand_total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }]
     ],
     theme: 'grid',
-    styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
     columnStyles: { 0: { cellWidth: 130 }, 1: { halign: 'right' } }
   });
   y = tableEndY(doc) + 4;
@@ -976,7 +983,7 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   // included. Whoever holds the ledger never has to add anything up.
   const po = model.previousOutstanding;
   if (po.months.length > 0 || po.currentMonth) {
-    y = sectionLabel(doc, 'Outstanding Summary (Previous Months + This Bill)', y);
+    y = sectionLabel(doc, 'Outstanding Summary (Previous Months + This Bill)', y, MARGIN, PRINT_FONT.label);
     autoTable(doc, {
       startY: y,
       margin: { left: MARGIN, right: MARGIN },
@@ -1004,7 +1011,7 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
         ]
       ],
       theme: 'grid',
-      styles: { font: MONO, fontSize: 7, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
+      styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
       headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
       footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
       columnStyles: { 1: { halign: 'right' as const }, 2: { halign: 'right' as const } }
@@ -1017,14 +1024,14 @@ export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
     y = 16;
   }
   doc.setFont(SANS, 'normal');
-  doc.setFontSize(8);
+  doc.setFontSize(PRINT_FONT.note);
   doc.setTextColor(...MUTED);
   doc.text('Challan-wise movement statement supporting the invoice quantity.', MARGIN, y + 12);
   doc.text('Authorised Signatory', PAGE_W - MARGIN, y + 4, { align: 'right' });
   doc.setDrawColor(...FAINT);
   doc.setLineWidth(0.3);
   doc.line(PAGE_W - MARGIN - 55, y + 8, PAGE_W - MARGIN, y + 8);
-  doc.setFontSize(7.5);
+  doc.setFontSize(PRINT_FONT.note);
   doc.text(str(biz.business_name).substring(0, 40), PAGE_W - MARGIN, y + 12, { align: 'right' });
 
   if (input.finalizeStamp !== false) {
@@ -1564,14 +1571,14 @@ export function buildMovementLedgerPdf(input: MovementLedgerPdfInput): jsPDF {
       ['Customer:', str(input.customerName).substring(0, 30)],
       ['Period:', str(input.periodLabel).substring(0, 30)],
     ]
-  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12 });
+  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: PRINT_FONT.header });
 
   // Gujarati nickname REPLACES the English name inline (same line, same size).
   const ledgerGu = (input.customerGujaratiName ?? '').trim();
-  const ledgerGuImg = ledgerGu ? gujaratiInlineImage(ledgerGu, 8) : null;
-  y = sectionCustomerLine(doc, y, input.customerName, input.customerMeta, ledgerGuImg);
+  const ledgerGuImg = ledgerGu ? gujaratiInlineImage(ledgerGu, PRINT_FONT.body) : null;
+  y = sectionCustomerLine(doc, y, input.customerName, input.customerMeta, ledgerGuImg, PRINT_FONT.label);
   doc.setFont(SANS, 'normal');
-  doc.setFontSize(7.5);
+  doc.setFontSize(PRINT_FONT.meta);
   doc.setTextColor(...MUTED);
   y += 1;
 
@@ -1583,21 +1590,21 @@ export function buildMovementLedgerPdf(input: MovementLedgerPdfInput): jsPDF {
       ? input.rows.map((r) => [r.date, r.docNo, r.type, r.productName, r.qty, r.unitCode, r.weight])
       : [['', '', '', 'No movements in the selected period', '', '', '']],
     theme: 'grid',
-    styles: { font: MONO, fontSize: 7.5, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
     columnStyles: {
       0: { cellWidth: 22 },
-      1: { cellWidth: 26 },
-      2: { cellWidth: 22 },
+      1: { cellWidth: 24 },
+      2: { cellWidth: 19 },
       4: { halign: 'right', fontStyle: 'bold' },
-      5: { halign: 'left' },
-      6: { halign: 'right' }
+      5: { cellWidth: 12, halign: 'left' },
+      6: { cellWidth: 24, halign: 'right' }
     }
   });
   y = tableEndY(doc) + 6;
 
   if (input.totals.length > 0) {
-    y = sectionLabel(doc, 'Product-wise Totals', y);
+    y = sectionLabel(doc, 'Product-wise Totals', y, MARGIN, PRINT_FONT.label);
     autoTable(doc, {
       startY: y,
       margin: { left: MARGIN, right: MARGIN },
@@ -1606,14 +1613,16 @@ export function buildMovementLedgerPdf(input: MovementLedgerPdfInput): jsPDF {
         x.productName, x.dispatched, x.returned, x.net, x.unitCode, x.netWeight
       ]),
       theme: 'grid',
-      styles: { font: MONO, fontSize: 7.5, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
+      styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
       headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
       footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
       columnStyles: {
-        1: { halign: 'right' },
-        2: { halign: 'right' },
-        3: { halign: 'right', fontStyle: 'bold' },
-        5: { halign: 'right' }
+        0: { cellWidth: 76 },
+        1: { cellWidth: 22, halign: 'right' },
+        2: { cellWidth: 22, halign: 'right' },
+        3: { cellWidth: 22, halign: 'right', fontStyle: 'bold' },
+        4: { cellWidth: 14 },
+        5: { cellWidth: 26, halign: 'right' }
       }
     });
     y = tableEndY(doc) + 6;
@@ -1672,7 +1681,7 @@ export function buildPartyPaymentReportPdf(input: PartyPaymentPdfInput): jsPDF {
       ...(input.periodLabel ? [['Period:', str(input.periodLabel)] as [string, string]] : []),
       ['Parties:', String(input.rows.length)]
     ]
-  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12 });
+  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: PRINT_FONT.header });
 
   autoTable(doc, {
     startY: 36,
@@ -1705,17 +1714,17 @@ export function buildPartyPaymentReportPdf(input: PartyPaymentPdfInput): jsPDF {
       }
     ]],
     theme: 'grid',
-    styles: { font: MONO, fontSize: 7.5, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
     footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
     columnStyles: {
-      0: { cellWidth: 9, halign: 'center' },
-      1: { cellWidth: 62 },
-      2: { cellWidth: 30 },
-      3: { cellWidth: 13, halign: 'center' },
-      4: { halign: 'right' },
-      5: { halign: 'right' },
-      6: { halign: 'right', fontStyle: 'bold' }
+      0: { cellWidth: 8, halign: 'center' },
+      1: { cellWidth: 39 },
+      2: { cellWidth: 31 },
+      3: { cellWidth: 11, halign: 'center' },
+      4: { cellWidth: 31, halign: 'right' },
+      5: { cellWidth: 31, halign: 'right' },
+      6: { cellWidth: 31, halign: 'right', fontStyle: 'bold' }
     }
   });
 

@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { buildPartyPaymentRows } from '../../src/utils/partyPayments';
+import { roundCurrency } from '../../src/utils/calculations';
 
 // Node has no window; the store guards all bridge access, so a bare stub suffices.
 (globalThis as unknown as { window: unknown }).window ??= {};
@@ -19,6 +21,8 @@ const FY_EDIT_LATER = '2019-05-12T10:00:00Z'; // 2019-20
 const FY_DELETE = '2018-04-10T10:00:00Z'; // 2018-19
 const FY_NUMBER = '2017-04-10T10:00:00Z'; // 2017-18
 const FY_PAY = '2016-04-10T10:00:00Z'; // 2016-17
+const FY_CANCEL_PAID = '2014-04-10T10:00:00Z'; // 2014-15
+const FY_DELETE_PAID = '2015-04-10T10:00:00Z'; // 2015-16
 
 const PROD_A = 'prod-1';
 const PROD_B = 'prod-2';
@@ -350,6 +354,92 @@ describe('invoice delete — children removed and number lifecycle', () => {
 
     expect(numC).not.toBe(numA);
     expect(Number(numC)).toBe(Number(numB) + 1);
+  });
+});
+
+describe('cancel then delete — a paid invoice leaves no trace on the customer', () => {
+  const partyRow = () => {
+    const s = state();
+    return buildPartyPaymentRows({
+      customers: s.customers,
+      invoices: s.invoices,
+      payments: s.invoicePayments
+    }).find((r) => r.customerId === custA)!;
+  };
+
+  it('cancelling an invoice with a payment reverses that payment and clears the balance', () => {
+    const beforeOutstanding = state().getCustomerOutstanding(custA);
+    const beforeRow = partyRow();
+
+    const created = makeInvoice({
+      invoiceDate: FY_CANCEL_PAID,
+      status: 'FINALIZED',
+      items: [{ quantity: 1, unitPrice: 100 }]
+    });
+    expect(created.success).toBe(true);
+    const id = created.invoiceId as string;
+    const pay = state().createInvoicePayment({
+      invoiceId: id,
+      amount: 40,
+      paymentMethod: 'CASH',
+      referenceNumber: 'RCPT-CANCEL',
+      notes: ''
+    });
+    expect(pay.success).toBe(true);
+    // ₹100 bill, ₹40 received → ₹60 still to take from the customer.
+    expect(state().getCustomerOutstanding(custA)).toBe(roundCurrency(beforeOutstanding + 60));
+
+    // Cancel works even though money was received: the receipt is reversed in
+    // the same action, so no phantom credit can survive the void invoice.
+    const res = state().cancelInvoice(id, 'billed by mistake');
+    expect(res.success).toBe(true);
+    expect(state().invoices[id].status).toBe('CANCELLED');
+    expect(state().invoicePayments[pay.paymentId as string].status).toBe('CANCELLED');
+    expect(state().getCustomerOutstanding(custA)).toBe(beforeOutstanding);
+
+    // Party payment report returns to exactly the pre-invoice row.
+    const afterRow = partyRow();
+    expect(afterRow.billCount).toBe(beforeRow.billCount);
+    expect(afterRow.totalBilled).toBe(beforeRow.totalBilled);
+    expect(afterRow.totalPaid).toBe(beforeRow.totalPaid);
+    expect(afterRow.balance).toBe(beforeRow.balance);
+  });
+
+  it('deleting the cancelled invoice removes its payments from the customer register', () => {
+    const beforeOutstanding = state().getCustomerOutstanding(custA);
+    const beforeRow = partyRow();
+
+    const created = makeInvoice({
+      invoiceDate: FY_DELETE_PAID,
+      status: 'FINALIZED',
+      items: [{ quantity: 1, unitPrice: 100 }]
+    });
+    expect(created.success).toBe(true);
+    const id = created.invoiceId as string;
+    const pay = state().createInvoicePayment({
+      invoiceId: id,
+      amount: 100,
+      paymentMethod: 'CASH',
+      referenceNumber: 'RCPT-DELETE',
+      notes: ''
+    });
+    expect(pay.success).toBe(true);
+    expect(state().getCustomerOutstanding(custA)).toBe(beforeOutstanding);
+
+    expect(state().cancelInvoice(id, 'cancel before delete').success).toBe(true);
+
+    // Cancelled invoices are now deletable, and the child payments go with them.
+    const del = state().deleteInvoice(id);
+    expect(del.success).toBe(true);
+    expect(state().invoices[id]).toBeUndefined();
+    expect(Object.values(state().invoiceItems).filter((i) => i.invoice_id === id)).toHaveLength(0);
+    expect(Object.values(state().invoicePayments).filter((p) => p.invoice_id === id)).toHaveLength(0);
+    expect(state().getCustomerOutstanding(custA)).toBe(beforeOutstanding);
+
+    const afterRow = partyRow();
+    expect(afterRow.billCount).toBe(beforeRow.billCount);
+    expect(afterRow.totalPaid).toBe(beforeRow.totalPaid);
+    expect(afterRow.balance).toBe(beforeRow.balance);
   });
 });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import type jsPDF from 'jspdf';
 import { buildInvoiceModeDoc, invoiceDocFilename } from '../../src/utils/invoiceDocs';
 import { buildInvoiceLedgerModel } from '../../src/utils/invoiceLedger';
+import { PRINT_FONT } from '../../src/utils/pdfDocuments';
 import { formatINR, roundCurrency } from '../../src/utils/calculations';
 import type { useAccountingStore as useAccountingStoreType } from '../../src/store/accountingStore';
 
@@ -33,6 +34,21 @@ const pdfText = (doc: jsPDF) =>
     .toString('latin1')
     .replace(/\0/g, '')
     .replace(/\\([()\\])/g, '$1');
+
+/** Font size of every text run rendering exactly `needle` (uncompressed stream). */
+function textRuns(doc: jsPDF, needle: string): Array<{ size: number }> {
+  const runs: Array<{ size: number }> = [];
+  const raw = Buffer.from(doc.output('arraybuffer') as ArrayBuffer).toString('latin1');
+  // Escaped parentheses inside a run (e.g. a section heading) must not end the
+  // Tj literal, so capture escapes before unescaping.
+  const re = /\/(F\d+) ([\d.]+) Tf|(-?[\d.]+) (-?[\d.]+) Td|\(((?:[^()\\]|\\.)*)\) Tj/g;
+  let size = 0;
+  for (let m = re.exec(raw); m; m = re.exec(raw)) {
+    if (m[2] !== undefined) size = Number(m[2]);
+    else if (m[5] !== undefined && m[5].replace(/\\([()\\])/g, '$1') === needle) runs.push({ size });
+  }
+  return runs;
+}
 
 let custId = '';
 let prodA = ''; // plain PCS (₹100)
@@ -220,6 +236,25 @@ describe('invoice challan ledger documents', () => {
     // ASCII-only theme: the ≈ glyph never enters the PDF (WinAnsi garbage).
     expect(text).not.toContain('≈');
     expect(invoiceDocFilename(invoice, 'ledger')).toBe(`ChallanLedger-${invoice.invoice_number}.pdf`);
+  });
+
+  it('prints the enlarged non-challan type scale', () => {
+    const { invoice, items, payments, allocations, s } = pieces();
+    const doc = buildInvoiceModeDoc(invoice, items, payments, allocations, 'ledger', s);
+
+    // Movement rows (challan refs) and the per-line summary use the body size.
+    const challan = textRuns(doc, 'CH-L-A1');
+    expect(challan).toHaveLength(1);
+    expect(challan[0].size).toBe(PRINT_FONT.body);
+
+    const product = textRuns(doc, 'Ledger PCS Widget');
+    expect(product.length).toBeGreaterThanOrEqual(1);
+    for (const run of product) expect(run.size).toBe(PRINT_FONT.body);
+
+    // Section headings follow the same scale.
+    const label = textRuns(doc, 'NET QUANTITY BILLED (DELIVERY - RETURN)');
+    expect(label).toHaveLength(1);
+    expect(label[0].size).toBe(PRINT_FONT.label);
   });
 
   it('a first-of-history bill shows only its month row and the pending total', () => {

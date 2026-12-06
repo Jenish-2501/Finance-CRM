@@ -12,9 +12,16 @@ export const Input: React.FC<InputProps> = ({ className, ...rest }) => (
   <input className={cn(fieldBase, 'px-3 py-1.5 text-xs font-sans', className)} {...rest} />
 );
 
-export const Textarea: React.FC<TextareaProps> = ({ className, ...rest }) => (
-  <textarea className={cn(fieldBase, 'px-3 py-2 text-xs font-sans min-h-20', className)} {...rest} />
+export const Textarea = React.forwardRef<HTMLTextAreaElement, TextareaProps>(
+  ({ className, ...rest }, ref) => (
+    <textarea
+      ref={ref}
+      className={cn(fieldBase, 'px-3 py-2 text-xs font-sans min-h-20', className)}
+      {...rest}
+    />
+  )
 );
+Textarea.displayName = 'Textarea';
 
 export const Select: React.FC<SelectProps> = ({ className, children, ...rest }) => (
   <select className={cn(fieldBase, 'px-2.5 py-1.5 text-xs font-sans', className)} {...rest}>
