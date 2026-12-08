@@ -209,7 +209,7 @@ describe('cash memos — cash sale without burning a GST number', () => {
       model.totals.taxable + model.totals.cgst + model.totals.sgst + model.totals.igst
     ).toBeCloseTo(1000, 2);
     expect(model.b2b).toHaveLength(1);
-    expect(model.b2b[0].invoiceNumber).toBe('1');
+    expect(model.b2b[0].invoiceNumber).toBe('1-24aacca1234a1z5-25/26');
 
     const { content } = buildGstr1Csv(model, {
       businessName: 'Maruti Infotech', gstin: '24ABCDE1234F1Z5',
@@ -254,19 +254,21 @@ describe('cash memos — cash sale without burning a GST number', () => {
     // Memo #2 is unsettled: no receipt section, outstanding 200.00.
     expect(text).not.toContain('CASH-SALE'); // the old auto-settle ref is gone
     expect(text).toContain('200.00');
-    expect(invoiceDocFilename(memo, 'invoice')).toBe('CashMemo-CM-2.pdf');
+    expect(invoiceDocFilename(memo, 'invoice')).toBe('CashMemo-CM-2-24aacca1234a1z5-25-26.pdf');
 
-    // Memo #1's collected cash prints as a payment receipt on its paper.
+    // Payment receipts are no longer printed on the invoice paper — the
+    // attached stationery has no such annex; collections live in Payments.
     const cm1Doc = buildInvoicePdf({
       invoice: s.invoices[cm1],
       items: Object.values(s.invoiceItems).filter((i) => i.invoice_id === cm1),
       payments: Object.values(s.invoicePayments).filter((p) => p.invoice_id === cm1),
       allocations: []
     });
-    expect(pdfText(cm1Doc)).toContain('CASH-001');
+    expect(pdfText(cm1Doc)).not.toContain('Payment Receipts Applied Against This Invoice');
+    expect(pdfText(cm1Doc)).not.toContain('CASH-001');
   });
 
-  it('its challan ledger carries no GST details either — and a GST invoice ledger keeps them', () => {
+  it('its challan ledger carries no GST details — and neither does a GST invoice ledger', () => {
     const s = state();
     const itemsOf = (id: string) => Object.values(s.invoiceItems).filter((i) => i.invoice_id === id);
 
@@ -276,8 +278,15 @@ describe('cash memos — cash sale without burning a GST number', () => {
       s.invoices[cm2], itemsOf(cm2), [], [], 'ledger', s
     );
     const ledgerText = pdfText(ledgerDoc);
-    expect(ledgerText).toContain('CHALLAN LEDGER');
-    expect(ledgerText).toContain('Memo No:'); // relabelled from Invoice No:
+    expect(ledgerText).toContain('CASH MEMO LEDGER');
+    // The statement header shows the party and its contact details, but no
+    // print date / GSTIN / document number.
+    expect(ledgerText).toContain('Party Name:-');
+    expect(ledgerText).toContain('Mobile:');
+    expect(ledgerText).toContain('Address:');
+    expect(ledgerText).not.toContain('Memo No:');
+    expect(ledgerText).not.toContain('Invoice No:');
+    expect(ledgerText).not.toContain('Print Date');
     // No GST identity anywhere: business header, customer line, or labels.
     expect(ledgerText).not.toContain('GSTIN');
     expect(ledgerText).not.toContain('PAN:');
@@ -293,12 +302,15 @@ describe('cash memos — cash sale without burning a GST number', () => {
     expect(bothText).not.toContain('Tax Invoice');
     expect(bothText).toContain('Cash Memo Ledger + Cash Memo');
 
-    // Guard against over-stripping: a GST invoice's ledger STILL prints the
-    // GSTIN lines (business header + registered customer).
+    // The ledger statement is deliberately identity-free for BOTH document
+    // types: print date, GSTIN and document number are all omitted.
     const gstLedger = buildInvoiceModeDoc(
       s.invoices[gst1], itemsOf(gst1), [], [], 'ledger', s
     );
-    expect(pdfText(gstLedger)).toContain('GSTIN');
+    const gstLedgerText = pdfText(gstLedger);
+    expect(gstLedgerText).toContain('Mobile:');
+    expect(gstLedgerText).not.toContain('GSTIN');
+    expect(gstLedgerText).not.toContain('Print Date');
 
     // The GST invoice PAPER dropped the audit-link column too (both types).
     const gstPaper = buildInvoiceModeDoc(

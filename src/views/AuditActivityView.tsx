@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
+import { formatDateDMY } from '../utils/calculations';
 import {
   Search,
   ChevronDown,
@@ -115,7 +116,7 @@ export const AuditActivityView: React.FC = () => {
                     </div>
 
                     <div className="text-right text-muted-foreground text-[11px]">
-                      <div>{new Date(log.created_at).toLocaleDateString()}</div>
+                      <div>{formatDateDMY(log.created_at)}</div>
                       <div>{new Date(log.created_at).toLocaleTimeString()}</div>
                     </div>
                   </div>

@@ -1,6 +1,8 @@
 import React, { useMemo } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { formatINR, roundCurrency } from '../utils/calculations';
+import { formatINR, roundCurrency, formatDateDMY } from '../utils/calculations';
+import { invoiceDisplayNumber } from '../utils/invoiceNumber';
+import { invoiceNetPayable } from '../utils/invoiceDiscount';
 import {
   TrendingUp,
   CreditCard,
@@ -50,7 +52,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpen
       if (inv.status !== 'FINALIZED') continue;
       const k = monthKeyOf(inv.invoice_date);
       const i = k ? idxOf.get(k) : undefined;
-      if (i !== undefined) out[i] = roundCurrency(out[i] + inv.grand_total);
+      if (i !== undefined) out[i] = roundCurrency(out[i] + invoiceNetPayable(inv));
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -117,7 +119,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpen
 
   // ---- Headline totals ----
   const finalizedInvoices = Object.values(invoices).filter((i) => i.status === 'FINALIZED');
-  const totalSales = finalizedInvoices.reduce((s, i) => roundCurrency(s + i.grand_total), 0);
+  const totalSales = finalizedInvoices.reduce((s, i) => roundCurrency(s + invoiceNetPayable(i)), 0);
   const activePayments = Object.values(invoicePayments).filter((p) => p.status === 'ACTIVE');
   const totalCollections = activePayments.reduce((s, p) => roundCurrency(s + p.amount), 0);
   const totalOutstanding = Math.max(0, roundCurrency(totalSales - totalCollections));
@@ -138,7 +140,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpen
       finalizedInvoices
         .map((inv) => {
           const paid = paidByInvoice.get(inv.id) ?? 0;
-          return { inv, paid, due: roundCurrency(inv.grand_total - paid) };
+          return { inv, paid, due: roundCurrency(invoiceNetPayable(inv) - paid) };
         })
         .filter((r) => r.due > 0.005)
         .sort((a, b) => b.due - a.due)
@@ -364,13 +366,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpen
               <TBody>
                 {dueRows.map(({ inv, paid, due }) => (
                   <TR key={inv.id} className="border-t border-border hover:bg-muted/50">
-                    <TD className="font-mono font-semibold">{inv.invoice_number}</TD>
+                    <TD className="font-mono font-semibold">{invoiceDisplayNumber(inv)}</TD>
                     <TD>{inv.customer_snapshot.customer_name}</TD>
                     <TD className="font-mono text-muted-foreground text-[11px]">
-                      {new Date(inv.invoice_date).toLocaleDateString()}
+                      {formatDateDMY(inv.invoice_date)}
                       <span className="block text-[10px]">{t('dashboard.daysPending', { count: daysSince(inv.invoice_date) })}</span>
                     </TD>
-                    <TD className="font-mono text-right">{formatINR(inv.grand_total)}</TD>
+                    <TD className="font-mono text-right">{formatINR(invoiceNetPayable(inv))}</TD>
                     <TD className="font-mono text-right text-emerald-800 dark:text-emerald-300">{formatINR(paid)}</TD>
                     <TD className="font-mono text-right font-bold text-destructive">{formatINR(due)}</TD>
                     <TD className="text-right">

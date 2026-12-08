@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { getMovementBillingStatus, roundCurrency, convertQuantity, toDisplayWeight, formatINR, formatBoxPcs, kolkataCalendarDay } from '../utils/calculations';
+import { getMovementBillingStatus, roundCurrency, convertQuantity, toDisplayWeight, formatINR, formatBoxPcs, kolkataCalendarDay, formatDateDMY } from '../utils/calculations';
 import {
   Truck,
   RotateCcw,
@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
-import { Button, Card, CardHeader, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Alert, Input, Label, Select } from '../components/ui';
+import { Button, Card, CardHeader, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Alert, Input, DateInput, Label, Select } from '../components/ui';
 import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
 import { DeliveryChallanPrintView } from '../components/challan/DeliveryChallanPrintView';
 import { ChallanEditModal } from '../components/challan/ChallanEditModal';
@@ -743,7 +743,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                             {t('customerInventory.returnSlipNo', { ref: rc.number })}
                           </div>
                           <div className="text-[11px] font-mono text-muted-foreground">
-                            {new Date(rc.date).toLocaleDateString()}
+                            {formatDateDMY(rc.date)}
                           </div>
                         </TD>
                         <TD>
@@ -819,7 +819,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                           {t('printBar.challanNo', { ref: ch.number })}
                         </div>
                         <div className="text-[11px] font-mono text-muted-foreground">
-                          {new Date(ch.date).toLocaleDateString()}
+                          {formatDateDMY(ch.date)}
                         </div>
                       </TD>
                       <TD>
@@ -1028,7 +1028,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                   return (
                     <TR key={mov.id} className="font-mono text-[11px]">
                       <TD className="text-muted-foreground">
-                        {new Date(mov.movement_date).toLocaleDateString()}
+                        {formatDateDMY(mov.movement_date)}
                       </TD>
 
                       <TD className="font-sans font-semibold">
@@ -1143,13 +1143,12 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
 
             <div>
               <Label className="mb-1">{t('customerInventory.challanDateLabel')}</Label>
-              <Input
-                type="date"
-                required
+              <DateInput
                 max={kolkataCalendarDay(new Date())}
                 value={dispatchForm.date}
-                onChange={(e) => setDispatchForm({ ...dispatchForm, date: e.target.value })}
+                onChange={(date) => setDispatchForm({ ...dispatchForm, date })}
                 className="w-full font-mono"
+                ariaLabel="Challan date"
               />
             </div>
           </div>

@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { formatINR, roundCurrency } from '../utils/calculations';
+import { formatINR, roundCurrency, kolkataCalendarDay, formatDateDMY } from '../utils/calculations';
 import { Download, Printer, X } from 'lucide-react';
-import { Button, CardHeader, Input, KpiCard, Label, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Well, Tabs } from '../components/ui';
+import { Button, CardHeader, Input, DateInput, KpiCard, Label, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Well, Tabs } from '../components/ui';
 import { buildPartyPaymentReportPdf, docToBase64 } from '../utils/pdfDocuments';
 import { printPdfDocument } from '../utils/printDocument';
 import { buildPartyPaymentRows, inRange } from '../utils/partyPayments';
@@ -10,10 +10,18 @@ import { buildGstr1Model, buildGstr1Csv } from '../utils/gstr1';
 import { useT } from '../i18n';
 
 /** '2026-01-31' → '31-01-2026'; empty shows an ellipsis for partial ranges. */
-const dmy = (day: string): string => {
-  if (!day) return '…';
-  const [y, m, d] = day.split('-');
-  return d && m && y ? `${d}-${m}-${y}` : day;
+const dmy = (day: string): string => formatDateDMY(day) || '…';
+
+/** Current month's first and last calendar day (Kolkata day, like billing). */
+const currentMonthRange = (): { from: string; to: string } => {
+  const ym = kolkataCalendarDay(new Date()).slice(0, 7);
+  const year = Number(ym.slice(0, 4));
+  const month = Number(ym.slice(5, 7));
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return {
+    from: `${ym}-01`,
+    to: `${ym}-${String(lastDay).padStart(2, '0')}`
+  };
 };
 
 /** Column totals for a GSTR-1 table block — B2B and B2C rows carry the same
@@ -43,8 +51,10 @@ export const ReportsView: React.FC = () => {
   } = useAccountingStore();
 
   const [activeReport, setActiveReport] = useState<'partyPayments' | 'gst'>('partyPayments');
-  const [partyFrom, setPartyFrom] = useState('');
-  const [partyTo, setPartyTo] = useState('');
+  // Party payments opens on the current month by default; "Clear range"
+  // still switches it back to all-time.
+  const [partyFrom, setPartyFrom] = useState(() => currentMonthRange().from);
+  const [partyTo, setPartyTo] = useState(() => currentMonthRange().to);
   const [gstFrom, setGstFrom] = useState('');
   const [gstTo, setGstTo] = useState('');
 
@@ -66,7 +76,7 @@ export const ReportsView: React.FC = () => {
     buildPartyPaymentReportPdf({
       business: businessSettings,
       logoDataUrl: businessSettings.logo_data ?? undefined,
-      reportDate: new Date().toLocaleDateString('en-GB').replace(/\//g, '-'),
+      reportDate: formatDateDMY(new Date()),
       ...(partyRanged ? { periodLabel: partyPeriodLabel } : {}),
       rows: partyRows
     });
@@ -150,11 +160,11 @@ export const ReportsView: React.FC = () => {
     <div className="no-print flex flex-wrap items-end gap-3 p-3 bg-muted border border-input rounded-lg">
       <div>
         <Label className="mb-1">{t('reports.rangeFrom')}</Label>
-        <Input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="w-40 font-mono" />
+        <DateInput value={from} onChange={setFrom} className="w-40 font-mono" ariaLabel="Report from date" />
       </div>
       <div>
         <Label className="mb-1">{t('reports.rangeTo')}</Label>
-        <Input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="w-40 font-mono" />
+        <DateInput value={to} onChange={setTo} className="w-40 font-mono" ariaLabel="Report to date" />
       </div>
       {(from || to) && (
         <Button variant="secondary" size="sm" onClick={() => { setFrom(''); setTo(''); }}>

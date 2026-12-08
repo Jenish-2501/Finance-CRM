@@ -266,19 +266,26 @@ that shaped the net from `invoice_allocations` — brought-forward rows flagged,
 delivered/returned/net summary tied to the money), 'both' = ONE merged document
 (`buildInvoiceWithLedgerPdf`: ledger pages first, invoice appended via `buildInvoicePdf`'s
 `reuseDoc`/`skipFooterStamp`, single footer/watermark). The Invoices table's Download/Print
-Ledger·Invoice·Both actions and the preview modal all emit the same bytes. On paper the party name
-is always ENGLISH on both the invoice and the ledger (the Gujarati nickname is reserved for the
-delivery challan booklet); neither document prints an Invoice Date line — the period and number
-identify it. The ledger's challan item table uses compact vertical cell padding so more challan
-entries fit on one page. Tests in `tests/billing/periodPersistence.test.tsx` and
-`tests/invoice-ledger/`.
-Ledger reading rules (mirror the Billing screen's challan table): rows of the SAME challan share one
-merged Date / Challan No. / Type cell (autoTable rowSpan — sibling rows provide only product, qty,
-unit, weight), and RETURN rows lead every number with `-` (qty in the movement unit, its KG
-equivalent likewise) so the paper itself shows what came back. Piece-mapped rows print their
-conversion on the paper: a second line under the product name — `1 Pcs = 500 g` (`gramsPerPiece`
-on `InvoiceLedgerRow` and the line summary) — so the Qty (pieces) and Weight (KG) columns read as
-one statement; the net-billed summary rows carry the same note. The TAX INVOICE's own item lines
+Ledger·Invoice·Both actions and the preview modal all emit the same bytes. The invoice paper follows the attached stationery design: subject line, devotional heading, large
+business name from the frozen snapshot, static `Mfg. of` line, address, phone/order number, party
+prefix from the frozen `customer_number`, Invoice No + Date box, six-column item grid
+(`No / Product Name / HSN Code / Qty (Kg.) / Rate / Amount`) with a blank ruled tail, split
+bank/cheque fields and CGST/SGST/Net Amount strip, In Word, bank/state/GST block, static 7-line
+Terms & Conditions and the `FOR … / E.& O.E. / Receiver's Sign / Prepared By / Authorized
+Signatory` sign-off. Both invoice and ledger tables use the same plain ruled grid (no dark fills)
+with compact even rows, matching the attached stationery; the old "Payment Receipts Applied
+Against This Invoice" annex is gone — collections live in the Payments register. Qty converts to KG when a weight mapping exists (KG/GRAM direct, piece
+mapping otherwise); non-weight products print their real quantity + unit. Party name is always
+ENGLISH on both invoice and ledger (Gujarati nickname stays on the delivery challan booklet), and
+the Invoice Date is back on both documents. Tests in `tests/billing/periodPersistence.test.tsx`,
+`tests/invoice/` and `tests/invoice-ledger/`.
+The ledger paper follows the attached statement design: A/C No box (frozen customer number),
+business name/address/phone/order number, From/To period and print date, party name + GSTIN,
+then a six-column challan grid (`Challan No / Date / Product / Qty / Rate / Amount`) with a
+`Total Bill` foot. Returns carry a negative quantity and negative extended amount. Below it a
+product-wise Qty/Rate/Amount block and a month-wise `OUTSTANDING SUMMARY` close with their
+totals, and the footer prints `Page No : n`. Piece-mapped rows still print `1 Pcs = 500 g`
+under the product name. The TAX INVOICE's own item lines
 carry the same note: `buildInvoiceModeDoc` attaches `gramsPerPiece` to lines billed in a
 piece-mapped product's PCS or KG unit and `withPcsNote` (module helper, shared with the ledger)
 prints it under the product name (`tests/invoice/invoicePcsNote.test.tsx`). The invoice's item
@@ -358,6 +365,13 @@ Auto-numbering (v8): plain global sequence from 1, no prefix, no FY link — `su
 (plain-integers-only scan, floor, skip-taken) + `business_settings.customer_next_number` floor
 (Settings-editable, backend-validated); create form auto-fills (editable override fast-forwards);
 failures burn nothing. Tests in `tests/customer-numbers/`.
+Firm groups (v25): a customer can have `parent_customer_id` + `firm_label` — firms are child customer
+records with their own GSTIN/number; cycle/self-parent rejected. CustomersView groups them under the
+parent with `+ Firm`. Billing can split one netted challan window into one invoice per firm by share
+(`createInvoicesForFirms` wraps `createInvoice`; shares must total 100%). `src/utils/firmSplit.ts`
+allocates whole units for PCS/BOX by largest remainder (7 pcs at 60/40 → 4 + 3, never 4.2 + 2.8),
+keeps fractions for KG/GRAM, and BillingView shows editable per-firm quantities with a sum check;
+challan links follow each firm's final allocated quantity. Tests in `tests/customer-firms/`.
 Dependencies: M13, M14 (persistence). Depended on by: M03, M04, M06.
 
 ### M10 products-uom
@@ -506,11 +520,31 @@ company CUSTOMER_DISPATCH/CUSTOMER_RETURN rows and the header, restoring stock; 
 release).
 Audit actions `INVOICE_UPDATED/DELETED`, `INVOICE_CANCELLED` (lists the reversed payment ids),
 `CHALLAN_UPDATED/DELETED`.
+Whole-bill discount (v26): `Invoice.discount_percent` + `discount_amount` are frozen on create
+(`createInvoice`, `createInvoiceFromPeriod`, `createInvoicesForFirms` all accept `discountPercent` or a
+direct `discountAmount`; amount-first entry wins and derives the percent) and recomputed on
+`updateInvoice`. Both entry fields stay in sync in BillingView/InvoiceEditModal via
+`resolveDiscountInput`. `grand_total` stays the ORIGINAL bill; `src/utils/invoiceDiscount.ts`
+(`invoiceNetPayable`, `invoiceDiscountAmount`) is the single source for net payable. Every money path
+converts to net payable before comparing with receipts: `getInvoiceOutstanding`, `getCustomerOutstanding`,
+`getCustomerLedger` debit, `partyPayments`, `invoiceLedger` previous-outstanding, Dashboard, PDFs and
+the payment screens — so selecting a customer in Payments shows only the discounted amount to collect.
+Old rows (no fields) behave as 0%. Tests in `tests/invoice-discount/`.
+Invoice display number: `src/utils/invoiceNumber.ts` renders `<dynamic>-<customer GSTIN>-<FY short>` for
+UI, PDFs, filenames and GSTR-1; the stored `invoice_number` stays the plain dynamic number so all
+numbering/uniqueness/gap logic is untouched (tests in `tests/invoice-number/`).
 Dependencies: M01, M13, M14, M15.
 
 ### M19 ui-flows
-Files: `src/App.tsx`, all 13 views, print views, `src/components/common/*`, `src/index.css`, `index.html`
+Files: `src/App.tsx`, all 14 views (incl. `src/views/DiscountsView.tsx`), print views,
+`src/components/common/*`, `src/index.css`, `index.html`
 Scope: navigation, modals, CustomerPicker keyboard/mouse flows, print parity, empty states.
+The `discounts` sidebar tab sits immediately after Payments: a read-only party-wise discount register
+(finalized discounted bills only) with From/To invoice-date filter, per-party totals and a bill-wise
+table showing original amount, discount %/amount and net payable. BillingView adds a `Discount (% of
+bill)` input and shows original vs net payable live; InvoiceEditModal can revise the percent while no
+ACTIVE payment exists. Printed invoices keep the original stationery at 0% and add Original Amount /
+Discount / Net Payable lines when a discount is present.
 Document edit/delete UI: invoice `InvoiceActionsCell` menu + `InvoicePrintView` toolbar + global preview in
 `App.tsx` open `InvoiceEditModal`; delete confirms then calls `deleteInvoice` and stays available on
 CANCELLED invoices (the supported paid-bill flow is Cancel → Delete). Challan holdings rows in

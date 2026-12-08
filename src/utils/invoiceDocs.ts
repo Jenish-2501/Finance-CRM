@@ -8,6 +8,7 @@
 // mode 'both'    → ONE merged document: ledger pages first, invoice appended
 // ---------------------------------------------------------------------------
 import type jsPDF from 'jspdf';
+import { invoiceDisplayNumber } from './invoiceNumber';
 import { Invoice, InvoiceItem, InvoicePayment, InvoiceCustomerInventoryAllocation } from '../types/database';
 import { useAccountingStore } from '../store/accountingStore';
 import { buildInvoicePdf, buildInvoiceLedgerPdf, buildInvoiceWithLedgerPdf, docToBase64 } from './pdfDocuments';
@@ -99,6 +100,7 @@ export function buildInvoiceModeDoc(
       invoice.customer_snapshot.mobile ? `Mobile: ${invoice.customer_snapshot.mobile}` : '',
       invoice.customer_snapshot.city || ''
     ].filter(Boolean).join('  |  '),
+    customerNumber: state.customers[invoice.customer_id]?.customer_number,
     customerGujaratiName: customerGuName || undefined,
     logoDataUrl
   };
@@ -108,7 +110,7 @@ export function buildInvoiceModeDoc(
 }
 
 export function invoiceDocFilename(invoice: Invoice, mode: InvoiceDocMode): string {
-  const safeNumber = invoice.invoice_number.replace(/[^a-z0-9-_]+/gi, '-');
+  const safeNumber = invoiceDisplayNumber(invoice).replace(/[^a-z0-9-_]+/gi, '-');
   const isCash = invoice.document_type === 'CASH_MEMO';
   if (mode === 'ledger') return `ChallanLedger-${safeNumber}.pdf`;
   if (mode === 'both') return isCash ? `CashMemo-Ledger-${safeNumber}.pdf` : `Invoice-Ledger-${safeNumber}.pdf`;

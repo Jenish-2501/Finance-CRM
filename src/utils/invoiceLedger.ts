@@ -12,6 +12,7 @@
 // ---------------------------------------------------------------------------
 import { CustomerInventoryMovement, Invoice, InvoiceItem, InvoicePayment, Product, ProductUnit, UnitOfMeasure } from '../types/database';
 import { BoxPcsDisplay, calculateInvoiceOutstanding, convertQuantity, roundCurrency, toDisplayWeight } from './calculations';
+import { invoiceNetPayable } from './invoiceDiscount';
 
 export interface PieceWeightMappingLite {
   kgUnitId: string;
@@ -127,8 +128,27 @@ export function buildInvoiceLedgerModel(input: InvoiceLedgerInput): InvoiceLedge
   const periodStartDay = (invoice.billing_period_start || '').slice(0, 10);
   const periodEndDay = (invoice.billing_period_end || '').slice(0, 10);
 
+  // Split bills created before allocations were linked leave the parent firm
+  // with no movement rows at all. When an invoice has no stored allocations,
+  // fall back to its own customer's challans inside the billed window — the
+  // challans stay with the original firm, so a child firm naturally has none.
+  const effectiveAllocations = allocations.length > 0
+    ? allocations
+    : Object.values(movements)
+        .filter((m) => m.customer_id === invoice.customer_id)
+        .filter((m) => m.movement_type === 'DISPATCH' || m.movement_type === 'RETURN')
+        .filter((m) => {
+          const day = (m.movement_date || '').slice(0, 10);
+          return (!periodStartDay || day >= periodStartDay) && (!periodEndDay || day <= periodEndDay);
+        })
+        .map((m) => ({
+          id: `fallback-${m.id}`,
+          customer_inventory_movement_id: m.id,
+          allocated_quantity: m.quantity
+        }));
+
   const rows: InvoiceLedgerRow[] = [];
-  for (const alloc of allocations) {
+  for (const alloc of effectiveAllocations) {
     const mov = movements[alloc.customer_inventory_movement_id];
     if (!mov) continue;
     const prod = products[mov.product_id];
@@ -174,7 +194,7 @@ export function buildInvoiceLedgerModel(input: InvoiceLedgerInput): InvoiceLedge
     // Attribute allocations to this line: unit match first; PCS movements
     // behind a KG line follow the mapping; leftovers land on a single-line
     // product (the only case the period netter produces).
-    const lineAllocations = allocations.filter((a) => {
+    const lineAllocations = effectiveAllocations.filter((a) => {
       const mov = movements[a.customer_inventory_movement_id];
       if (!mov || mov.product_id !== line.product_id) return false;
       if (items.length === 1) return true;
@@ -273,7 +293,7 @@ function buildPreviousOutstanding(invoice: Invoice, input: InvoiceLedgerInput): 
   }
   const unsettledDue = (inv: Invoice): number =>
     calculateInvoiceOutstanding(
-      inv.grand_total,
+      invoiceNetPayable(inv),
       inv.status,
       input.customerPayments!.filter((p) => p.invoice_id === inv.id)
     ).outstanding;

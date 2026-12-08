@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { Product } from '../types/database';
-import { formatINR, toPcsDisplayQty, kolkataCalendarDay, formatBoxPcs } from '../utils/calculations';
+import { formatINR, toPcsDisplayQty, kolkataCalendarDay, formatBoxPcs, formatDateDMY } from '../utils/calculations';
 import {
   Plus,
   Search,
@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
-import { Button, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Input, Label, Select, Alert } from '../components/ui';
+import { Button, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Input, DateInput, Label, Select, Alert } from '../components/ui';
 import { useT } from '../i18n';
 
 export const ProductsView: React.FC = () => {
@@ -743,8 +743,8 @@ export const ProductsView: React.FC = () => {
                       </div>
                       <div className="text-muted-foreground text-[11px]">
                         {pp.effective_to
-                          ? t('products.dateRange', { from: new Date(pp.effective_from).toLocaleDateString(), to: new Date(pp.effective_to).toLocaleDateString() })
-                          : t('products.fromOnwards', { from: new Date(pp.effective_from).toLocaleDateString() })}
+                          ? t('products.dateRange', { from: formatDateDMY(pp.effective_from), to: formatDateDMY(pp.effective_to) })
+                          : t('products.fromOnwards', { from: formatDateDMY(pp.effective_from) })}
                       </div>
                     </div>
                   );
@@ -954,12 +954,11 @@ export const ProductsView: React.FC = () => {
 
           <div>
             <Label className="mb-1">{t('products.pDate')}</Label>
-            <Input
-              type="date"
-              required
+            <DateInput
               value={newPriceForm.effective_from}
-              onChange={(e) => setNewPriceForm({ ...newPriceForm, effective_from: e.target.value })}
+              onChange={(effective_from) => setNewPriceForm({ ...newPriceForm, effective_from })}
               className="w-full font-mono"
+              ariaLabel="Effective from"
             />
           </div>
 

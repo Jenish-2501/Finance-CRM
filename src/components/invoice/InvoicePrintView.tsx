@@ -2,6 +2,9 @@ import React, { useState, useMemo } from 'react';
 import { Invoice, InvoiceItem, InvoicePayment, InvoiceCustomerInventoryAllocation } from '../../types/database';
 import { useAccountingStore } from '../../store/accountingStore';
 import { buildInvoiceModeDoc, invoiceDocFilename, docToBase64, InvoiceDocMode } from '../../utils/invoiceDocs';
+import { invoiceDisplayNumber } from '../../utils/invoiceNumber';
+import { invoiceNetPayable } from '../../utils/invoiceDiscount';
+import { formatDateDMY } from '../../utils/calculations';
 import { printPdfDocument } from '../../utils/printDocument';
 import type jsPDF from 'jspdf';
 import { Printer, X, CheckCircle, Download, Pencil, Trash2 } from 'lucide-react';
@@ -46,7 +49,7 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
   const { customerInventoryMovements, uoms, getPieceWeightMapping, businessSettings, customers } = useAccountingStore();
   const activePayments = payments.filter((p) => p.status === 'ACTIVE');
   const totalPaid = activePayments.reduce((sum, p) => sum + p.amount, 0);
-  const outstanding = invoice.status === 'CANCELLED' ? 0 : Math.max(0, invoice.grand_total - totalPaid);
+  const outstanding = invoice.status === 'CANCELLED' ? 0 : Math.max(0, invoiceNetPayable(invoice) - totalPaid);
 
   // The ONE document object behind preview, download and print — they cannot
   // drift apart because they are literally the same bytes. InvoicePrintView
@@ -106,7 +109,7 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
             {invoice.status}
           </Badge>
           <span className="text-xs text-muted-foreground font-mono">
-            {t('printBar.invCreated', { number: invoice.invoice_number, date: new Date(invoice.created_at).toLocaleDateString() })}
+            {t('printBar.invCreated', { number: invoiceDisplayNumber(invoice), date: formatDateDMY(invoice.created_at) })}
           </span>
         </div>
 
@@ -172,14 +175,14 @@ export const InvoicePrintView: React.FC<InvoicePrintViewProps> = ({
           drift apart. */}
       <PdfPreview
         doc={doc}
-        ariaLabel={mode === 'ledger' ? `Challan ledger ${invoice.invoice_number}` : `Tax invoice ${invoice.invoice_number}`}
+        ariaLabel={mode === 'ledger' ? `Challan ledger ${invoiceDisplayNumber(invoice)}` : `Tax invoice ${invoiceDisplayNumber(invoice)}`}
       />
 
       {onCancel && (
         <ReasonPromptModal
           isOpen={cancelPromptOpen}
           title={t('printBar.cancelInvoice')}
-          subtitle={`Invoice #${invoice.invoice_number}`}
+          subtitle={`Invoice #${invoiceDisplayNumber(invoice)}`}
           prompt={t('printBar.cancelReason')}
           confirmLabel={t('printBar.cancelInvoice')}
           onClose={() => setCancelPromptOpen(false)}

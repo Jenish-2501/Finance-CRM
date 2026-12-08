@@ -85,6 +85,8 @@ describe('v6 → v13 upgrade adoption', () => {
         { version: 22 },
         { version: 23 },
         { version: 24 },
+        { version: 25 },
+        { version: 26 },
       ]);
 
       const inv = db.prepare('SELECT invoice_number, fy FROM invoices WHERE id=?').get('inv-old') as {

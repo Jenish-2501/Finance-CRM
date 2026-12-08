@@ -82,7 +82,7 @@ function customerNames(): string[] {
 
   // Passcode row + schema history survive; boot defaults are re-seeded.
   assert.ok(count('auth_settings') >= 1, 'auth_settings kept');
-  assert.ok(count('_migrations') >= 24, '_migrations kept');
+  assert.ok(count('_migrations') >= 26, '_migrations kept');
   assert.equal(count('business_settings'), 1, 'business defaults re-seeded once');
   assert.equal(count('uoms'), 4, 'standard UOMs re-seeded');
 

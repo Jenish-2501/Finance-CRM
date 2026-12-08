@@ -4,6 +4,8 @@ export const customers = sqliteTable('customers', {
   id: text('id').primaryKey(),
   customerName: text('customer_name').notNull(),
   customerNumber: text('customer_number').notNull(), // searchable short code, unique
+  parentCustomerId: text('parent_customer_id'), // v25: firm of this parent customer, null = standalone
+  firmLabel: text('firm_label'), // v25: short label (e.g. "Firm A"), null = none
   gujaratiName: text('gujarati_name'), // optional Gujarati nickname (v16), null = none
   pan: text('pan').notNull(),
   gstNumber: text('gst_number').notNull(),

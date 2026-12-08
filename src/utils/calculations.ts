@@ -400,9 +400,31 @@ export function kolkataCalendarDay(instant: string | Date): string {
  * SAME calendar `kolkataCalendarDay` uses, reshaped the way the printed
  * booklet writes dates.
  */
-export function formatChallanDateDMY(instant: string | Date): string {
-  const [y, m, d] = kolkataCalendarDay(instant).split('-');
+export function formatDateDMY(instant: string | Date): string {
+  if (!instant) return '';
+  const date = typeof instant === 'string' ? new Date(instant) : instant;
+  if (Number.isNaN(date.getTime())) return '';
+  const [y, m, d] = kolkataCalendarDay(date).split('-');
   return `${d}-${m}-${y}`;
+}
+
+/** Backwards-compatible name used by the challan print code. */
+export const formatChallanDateDMY = formatDateDMY;
+
+/**
+ * Parse a strict `dd-mm-yyyy` date into an ISO `yyyy-mm-dd` day string.
+ * Returns null for an invalid calendar date — callers keep their old value.
+ */
+export function parseDateDMY(text: string): string | null {
+  const match = /^(\d{2})-(\d{2})-(\d{4})$/.exec(text.trim());
+  if (!match) return null;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const roundTrip = new Date(`${iso}T12:00:00Z`).toISOString().slice(0, 10);
+  return roundTrip === iso ? iso : null;
 }
 
 /**
@@ -421,6 +443,11 @@ export function formatChallanTimeHM(instant: string | Date): string {
   })
     .format(d)
     .replace(/[\u00A0\u202F]/g, ' ');
+}
+
+/** Audit timestamps: dd-mm-yyyy hh:mm AM/PM on the Kolkata clock. */
+export function formatDateTimeDMY(instant: string | Date): string {
+  return `${formatDateDMY(instant)} ${formatChallanTimeHM(instant)}`;
 }
 
 /**

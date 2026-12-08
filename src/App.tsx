@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { useAccountingStore } from './store/accountingStore';
+import { invoiceDisplayNumber } from './utils/invoiceNumber';
+import { formatDateDMY } from './utils/calculations';
 import { Sidebar, NavigationTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { DashboardView } from './views/DashboardView';
@@ -11,6 +13,7 @@ import { BillingView } from './views/BillingView';
 import { CustomerPricingView } from './views/CustomerPricingView';
 import { InvoicesView } from './views/InvoicesView';
 import { PaymentsView } from './views/PaymentsView';
+import { DiscountsView } from './views/DiscountsView';
 import { ReportsView } from './views/ReportsView';
 import { SettingsView } from './views/SettingsView';
 import { LanguageSettingsView } from './views/settings/LanguageSettingsView';
@@ -194,6 +197,8 @@ export default function App() {
               />
             )}
 
+            {activeTab === 'discounts' && <DiscountsView />}
+
             {activeTab === 'reports' && <ReportsView />}
 
             {activeTab === 'settings' && <SettingsView />}
@@ -212,8 +217,8 @@ export default function App() {
         <Modal
           isOpen={Boolean(selectedInvoiceIdForPreview)}
           onClose={() => setSelectedInvoiceIdForPreview(null)}
-          title={`Tax Invoice #${previewInvoice.invoice_number}`}
-          subtitle={`Customer: ${previewInvoice.customer_snapshot.customer_name} • Date: ${new Date(previewInvoice.invoice_date).toLocaleDateString()}`}
+          title={`Tax Invoice #${invoiceDisplayNumber(previewInvoice)}`}
+          subtitle={`Customer: ${previewInvoice.customer_snapshot.customer_name} • Date: ${formatDateDMY(previewInvoice.invoice_date)}`}
           maxWidth="full"
         >
           <InvoicePrintView
@@ -238,7 +243,7 @@ export default function App() {
                 : undefined
             }
             onDelete={() => {
-              if (!window.confirm(`Delete invoice #${previewInvoice.invoice_number}? This cannot be undone.`)) {
+              if (!window.confirm(`Delete invoice #${invoiceDisplayNumber(previewInvoice)}? This cannot be undone.`)) {
                 return;
               }
               const result = deleteInvoice(previewInvoice.id);
@@ -262,7 +267,7 @@ export default function App() {
         <Modal
           isOpen={Boolean(editingInvoiceIdForPreview)}
           onClose={() => setEditingInvoiceIdForPreview(null)}
-          title={`Edit Invoice #${invoices[editingInvoiceIdForPreview].invoice_number}`}
+          title={`Edit Invoice #${invoiceDisplayNumber(invoices[editingInvoiceIdForPreview])}`}
           subtitle={invoices[editingInvoiceIdForPreview].customer_snapshot.customer_name}
           maxWidth="4xl"
         >

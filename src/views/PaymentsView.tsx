@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { PaymentMethod } from '../types/database';
-import { formatINR, roundCurrency, kolkataCalendarDay, allocateBulkAmount } from '../utils/calculations';
+import { formatINR, roundCurrency, kolkataCalendarDay, allocateBulkAmount, formatDateDMY } from '../utils/calculations';
+import { invoiceDisplayNumber } from '../utils/invoiceNumber';
 import {
   Layers,
   Search,
@@ -10,7 +11,7 @@ import {
 import { Modal } from '../components/common/Modal';
 import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 import { Badge } from '../components/common/Badge';
-import { Alert, Button, Input, Label, PageHeader, SearchInput, Select, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
+import { Alert, Button, Input, DateInput, Label, PageHeader, SearchInput, Select, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
 import { useT } from '../i18n';
 
 interface PaymentsViewProps {
@@ -197,7 +198,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     const q = searchQuery.toLowerCase();
     return (
       p.reference_number.toLowerCase().includes(q) ||
-      (inv && inv.invoice_number.toLowerCase().includes(q)) ||
+      (inv && invoiceDisplayNumber(inv).toLowerCase().includes(q)) ||
       (inv && inv.customer_snapshot.customer_name.toLowerCase().includes(q))
     );
   });
@@ -256,7 +257,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                   return (
                     <TR key={pay.id} className="font-mono text-[11px]">
                       <TD className="text-muted-foreground">
-                        {new Date(pay.payment_date).toLocaleDateString()}
+                        {formatDateDMY(pay.payment_date)}
                       </TD>
 
                       <TD className="font-semibold">
@@ -265,7 +266,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                             onClick={() => onOpenInvoice && onOpenInvoice(inv.id)}
                             className="hover:underline flex items-center gap-1 text-foreground font-bold"
                           >
-                            <span>{inv.invoice_number}</span>
+                            <span>{invoiceDisplayNumber(inv)}</span>
                           </button>
                         ) : (
                           t('payments.unknownInvoice')
@@ -377,9 +378,9 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
                           onChange={() => handleBulkToggle(inv.id, outstanding)}
                           className="w-4 h-4 accent-emerald-600"
                         />
-                        <span className="font-mono font-bold">{inv.invoice_number}</span>
+                        <span className="font-mono font-bold">{invoiceDisplayNumber(inv)}</span>
                         <span className="text-muted-foreground">
-                          {new Date(inv.invoice_date).toLocaleDateString()}
+                          {formatDateDMY(inv.invoice_date)}
                         </span>
                         <span className="ml-auto font-mono font-semibold text-amber-800 dark:text-amber-300">
                           {formatINR(outstanding)}
@@ -401,7 +402,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
               <div className="text-muted-foreground">{t('payments.bulkAllocation')}</div>
               {bulkAllocation.map((a) => (
                 <div key={a.id} className="flex items-center justify-between">
-                  <span>#{invoices[a.id]?.invoice_number}</span>
+                  <span>#{invoiceDisplayNumber(invoices[a.id])}</span>
                   <span className="flex items-center gap-2">
                     {formatINR(a.amount)}
                     <Badge variant={a.fullySettled ? 'success' : 'neutral'}>
@@ -448,12 +449,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <Label className="block mb-1">{t('payments.receiptDate')}</Label>
-              <Input
-                type="date"
-                required
+              <DateInput
                 value={bulkDate}
-                onChange={(e) => setBulkDate(e.target.value)}
+                onChange={setBulkDate}
                 className="w-full font-mono"
+                ariaLabel="Receipt date"
               />
             </div>
 

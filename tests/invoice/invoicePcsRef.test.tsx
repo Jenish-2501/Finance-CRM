@@ -97,10 +97,11 @@ describe('invoice qty column prints plain quantity only', () => {
     // The ≈-based qty reference is gone from the PDF (it printed as garbage
     // "H" in the mono font); the quantity prints bare in the Qty column.
     expect(pdfText()).not.toContain('≈');
-    // And the allocation audit annex is gone from the paper — the PCS
-    // breakdown ("Challan #CH-PCS-1: 4 PCS") lives on the challan ledger only.
+    // Weight-billed lines show both the piece count and the converted KG —
+    // the old "AUDIT LINK" annex is still gone from the paper.
     expect(pdfText()).not.toContain('AUDIT LINK');
-    expect(pdfText()).not.toContain('4 PCS');
+    expect(pdfText()).toContain('4 PCS');
+    expect(pdfText()).toContain('1 KG');
   });
 
   it('never labels gram allocations as PCS', async () => {

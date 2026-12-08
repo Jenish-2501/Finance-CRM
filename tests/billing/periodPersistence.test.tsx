@@ -21,15 +21,18 @@ const mount = () =>
 describe('billing period persistence', () => {
   it('keeps the chosen from/to range when leaving and returning to the wizard', () => {
     const { container, unmount } = mount();
-    const dates = container.querySelectorAll<HTMLInputElement>('input[type="date"]');
-    expect(dates.length).toBeGreaterThanOrEqual(2);
-    fireEvent.change(dates[0], { target: { value: '2026-02-01' } });
-    fireEvent.change(dates[1], { target: { value: '2026-02-28' } });
+    const start = container.querySelector<HTMLInputElement>('input[aria-label="Billing period start"]')!;
+    const end = container.querySelector<HTMLInputElement>('input[aria-label="Billing period end"]')!;
+    expect(start).toBeTruthy();
+    expect(end).toBeTruthy();
+    fireEvent.change(start, { target: { value: '01-02-2026' } });
+    fireEvent.change(end, { target: { value: '28-02-2026' } });
     unmount();
 
     const { container: reopened } = mount();
-    const restored = reopened.querySelectorAll<HTMLInputElement>('input[type="date"]');
-    expect(restored[0].value).toBe('2026-02-01');
-    expect(restored[1].value).toBe('2026-02-28');
+    const restoredStart = reopened.querySelector<HTMLInputElement>('input[aria-label="Billing period start"]')!;
+    const restoredEnd = reopened.querySelector<HTMLInputElement>('input[aria-label="Billing period end"]')!;
+    expect(restoredStart.value).toBe('01-02-2026');
+    expect(restoredEnd.value).toBe('28-02-2026');
   });
 });

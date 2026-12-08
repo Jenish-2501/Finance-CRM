@@ -399,10 +399,10 @@ describe('cancel then delete — a paid invoice leaves no trace on the customer'
 
     // Party payment report returns to exactly the pre-invoice row.
     const afterRow = partyRow();
-    expect(afterRow.billCount).toBe(beforeRow.billCount);
-    expect(afterRow.totalBilled).toBe(beforeRow.totalBilled);
-    expect(afterRow.totalPaid).toBe(beforeRow.totalPaid);
-    expect(afterRow.balance).toBe(beforeRow.balance);
+    expect(afterRow?.billCount ?? 0).toBe(beforeRow?.billCount ?? 0);
+    expect(afterRow?.totalBilled ?? 0).toBe(beforeRow?.totalBilled ?? 0);
+    expect(afterRow?.totalPaid ?? 0).toBe(beforeRow?.totalPaid ?? 0);
+    expect(afterRow?.balance ?? 0).toBe(beforeRow?.balance ?? 0);
   });
 
   it('deleting the cancelled invoice removes its payments from the customer register', () => {
@@ -437,9 +437,9 @@ describe('cancel then delete — a paid invoice leaves no trace on the customer'
     expect(state().getCustomerOutstanding(custA)).toBe(beforeOutstanding);
 
     const afterRow = partyRow();
-    expect(afterRow.billCount).toBe(beforeRow.billCount);
-    expect(afterRow.totalPaid).toBe(beforeRow.totalPaid);
-    expect(afterRow.balance).toBe(beforeRow.balance);
+    expect(afterRow?.billCount ?? 0).toBe(beforeRow?.billCount ?? 0);
+    expect(afterRow?.totalPaid ?? 0).toBe(beforeRow?.totalPaid ?? 0);
+    expect(afterRow?.balance ?? 0).toBe(beforeRow?.balance ?? 0);
   });
 });
 

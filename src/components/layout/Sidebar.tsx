@@ -15,7 +15,8 @@ import {
   FileCheck,
   Tag,
   DatabaseBackup,
-  Languages
+  Languages,
+  BadgePercent
 } from 'lucide-react';
 
 export type NavigationTab =
@@ -23,6 +24,7 @@ export type NavigationTab =
   | 'billing'
   | 'invoices'
   | 'payments'
+  | 'discounts'
   | 'customers'
   | 'products'
   | 'company-inventory'
@@ -64,7 +66,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, role 
         { id: 'billing' as NavigationTab, label: t('nav.billing'), icon: FileCheck },
         { id: 'pricing' as NavigationTab, label: t('nav.pricing'), icon: Tag },
         { id: 'invoices' as NavigationTab, label: t('nav.invoices'), icon: FileText },
-        { id: 'payments' as NavigationTab, label: t('nav.payments'), icon: CreditCard }
+        { id: 'payments' as NavigationTab, label: t('nav.payments'), icon: CreditCard },
+        { id: 'discounts' as NavigationTab, label: t('nav.discounts'), icon: BadgePercent }
       ]
     },
     {

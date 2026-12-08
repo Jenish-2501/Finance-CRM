@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Alert, Button, Input, Label } from '../ui';
+import { Alert, Button, Input, DateInput, Label } from '../ui';
+import { kolkataCalendarDay } from '../../utils/calculations';
 import { useAccountingStore } from '../../store/accountingStore';
 import { useT } from '../../i18n';
 
@@ -99,12 +100,12 @@ export const ChallanEditModal: React.FC<ChallanEditModalProps> = ({
 
       <div>
         <Label className="mb-1">{t('customerInventory.challanDateLabel')}</Label>
-        <Input
-          type="date"
+        <DateInput
           value={dateStr}
-          max={new Date().toISOString().slice(0, 10)}
-          onChange={(e) => setDateStr(e.target.value)}
+          max={kolkataCalendarDay(new Date())}
+          onChange={setDateStr}
           className="w-full sm:w-56 font-mono"
+          ariaLabel="Challan date"
         />
       </div>
 

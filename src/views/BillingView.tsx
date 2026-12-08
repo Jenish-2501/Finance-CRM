@@ -1,6 +1,8 @@
 import React, { Fragment, useEffect, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
-import { formatINR, calculateInvoiceTotals, calculateLineItemFinancials, getFyForDate, getCustomerStateCode, kolkataCalendarDay } from '../utils/calculations';
+import { formatINR, roundCurrency, calculateInvoiceTotals, calculateLineItemFinancials, getFyForDate, getCustomerStateCode, kolkataCalendarDay, formatDateDMY } from '../utils/calculations';
+import { resolveDiscountInput } from '../utils/invoiceDiscount';
+import { allocateFirmQuantities, isWeightUnit } from '../utils/firmSplit';
 import {
   CheckCircle,
   AlertCircle,
@@ -9,7 +11,7 @@ import {
   Printer
 } from 'lucide-react';
 import { Badge } from '../components/common/Badge';
-import { PageHeader, Alert, Button, Card, Input, Label, TableShell, Table, THead, TBody, TR, TH, TD, Textarea } from '../components/ui';
+import { PageHeader, Alert, Button, Card, Input, DateInput, Label, TableShell, Table, THead, TBody, TR, TH, TD, Textarea } from '../components/ui';
 import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
 import { QuantityCell } from '../components/common/QuantityCell';
 import { useT } from '../i18n';
@@ -53,10 +55,12 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const { t } = useT();
   const {
     customers,
+    invoices,
     businessSettings,
     invoiceSeries,
     previewPeriodNetting,
-    createInvoiceFromPeriod
+    createInvoiceFromPeriod,
+    createInvoicesForFirms
   } = useAccountingStore();
 
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>(initialCustomerId);
@@ -76,8 +80,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }
   }, [billingPeriodStart, billingPeriodEnd]);
   const [otherCharges, setOtherCharges] = useState(0);
+  // Whole-bill concession, entered either as a percentage or as rupees. The
+  // last field touched is the source of truth; the other one is derived.
+  const [discountInput, setDiscountInput] = useState(0);
+  const [discountMode, setDiscountMode] = useState<'percent' | 'amount'>('percent');
   const [billingNotes, setBillingNotes] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(() => kolkataCalendarDay(new Date()));
+  // Blank = auto next number; typed = reuse a gap left by a deleted invoice.
+  const [invoiceNumberOverride, setInvoiceNumberOverride] = useState('');
+  const [splitAcrossFirms, setSplitAcrossFirms] = useState(false);
+  const [firmShares, setFirmShares] = useState<Record<string, number>>({});
+  // Manual quantity overrides keyed by `${firmId}::${lineIndex}` — only used
+  // when the percentage-based whole-unit split needs a human decision.
+  const [firmQtyOverrides, setFirmQtyOverrides] = useState<Record<string, number>>({});
   const [isCreating, setIsCreating] = useState(false);
   const [isFinalizeImmediately, setIsFinalizeImmediately] = useState(true);
   // Cash sale: cash memo on its own CM series — zero GST, no tax invoice
@@ -127,6 +142,16 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }),
     otherCharges
   );
+  const appliedDiscount = resolveDiscountInput(
+    discountInput,
+    discountMode,
+    estimatedTotals.grandTotal
+  );
+  const appliedDiscountPercent = appliedDiscount.percent;
+  const estimatedDiscountAmount = appliedDiscount.amount;
+  const estimatedNetPayable = roundCurrency(
+    estimatedTotals.grandTotal - estimatedDiscountAmount
+  );
 
   const handleGenerateInvoice = (openPreview = false) => {
     if (isCreating) return; // double-submit guard: one number per click
@@ -141,16 +166,90 @@ export const BillingView: React.FC<BillingViewProps> = ({
       setCreationError(t('billing.errNothingBillable'));
       return;
     }
+    const manualNumber = invoiceNumberOverride.trim();
+    if (manualNumber) {
+      const fy = getFyForDate(new Date(`${invoiceDate}T12:00:00`).toISOString());
+      if (Object.values(invoices).some((i) => i.fy === fy && i.invoice_number === manualNumber)) {
+        setCreationError(`Invoice number ${manualNumber} already exists in FY ${fy}.`);
+        return;
+      }
+    }
     setIsCreating(true);
+    if (splitAcrossFirms) {
+      if (groupFirms.length <= 1 || !splitReady) {
+        setIsCreating(false);
+        setCreationError(
+          qtyIssues.length > 0
+            ? `Firm quantities must total the net bill: ${qtyIssues.join('; ')}`
+            : 'Firm shares must add up to 100%.'
+        );
+        return;
+      }
+      const splits = activeFirms
+        .map((firm) => ({
+          customerId: firm.id,
+          items: netting.billableLines
+            .map((l, index) => {
+              const quantity = qtyFor(firm.id, index);
+              // Each firm's ledger carries its own share of every challan.
+              const ratio = l.billQty > 0 ? quantity / l.billQty : 0;
+              const movementAllocations = [...l.broughtForwardChallans, ...l.challans]
+                .map((c) => ({
+                  movementId: c.movementId,
+                  allocatedQuantity: roundCurrency(c.quantity * ratio)
+                }))
+                .filter((a) => a.allocatedQuantity > 0);
+              return {
+                productId: l.productId,
+                unitId: l.billingUnitId,
+                quantity,
+                unitPrice: l.rate,
+                movementAllocations
+              };
+            })
+            .filter((i) => i.quantity > 0)
+        }))
+        .filter((split) => split.items.length > 0);
+      const expectedQuantity = roundCurrency(
+        netting.billableLines.reduce(
+          (sum, l) => sum + (isWeightUnit(l.billingUnitCode) ? roundCurrency(l.billQty) : Math.round(l.billQty)),
+          0
+        )
+      );
+      const result = createInvoicesForFirms({
+        splits,
+        billingPeriodStart,
+        billingPeriodEnd,
+        otherCharges: Number(otherCharges) || 0,
+        discountPercent: appliedDiscountPercent,
+        discountAmount: estimatedDiscountAmount,
+        discountFirmId: effectiveCustomerId,
+        notes: billingNotes,
+        status: isFinalizeImmediately ? 'FINALIZED' : 'DRAFT',
+        invoiceDate: new Date(`${invoiceDate}T12:00:00`).toISOString(),
+        documentType: cashSale ? 'CASH_MEMO' : 'GST_INVOICE',
+        expectedQuantity
+      });
+      setIsCreating(false);
+      if (!result.success || result.invoiceIds.length === 0) {
+        setCreationError(result.error || 'Could not create firm invoices.');
+      } else {
+        onInvoiceCreated(result.invoiceIds[0], openPreview);
+      }
+      return;
+    }
     const result = createInvoiceFromPeriod({
       customerId: effectiveCustomerId,
       periodStart: billingPeriodStart,
       periodEnd: billingPeriodEnd,
       otherCharges: Number(otherCharges) || 0,
+      discountPercent: appliedDiscountPercent,
+      discountAmount: estimatedDiscountAmount,
       notes: billingNotes,
       status: isFinalizeImmediately ? 'FINALIZED' : 'DRAFT',
       invoiceDate: new Date(`${invoiceDate}T12:00:00`).toISOString(),
-      documentType: cashSale ? 'CASH_MEMO' : 'GST_INVOICE'
+      documentType: cashSale ? 'CASH_MEMO' : 'GST_INVOICE',
+      invoiceNumber: manualNumber || undefined
     });
     setIsCreating(false);
 
@@ -171,6 +270,67 @@ export const BillingView: React.FC<BillingViewProps> = ({
     : previewSeries
       ? previewSeries.next_number
       : businessSettings.invoice_start_number;
+  // Live guard: a typed number is checked as it is typed, before generation.
+  const typedInvoiceNumber = invoiceNumberOverride.trim();
+  const duplicateInvoiceNumber =
+    typedInvoiceNumber.length > 0 &&
+    Object.values(invoices).some(
+      (i) => i.fy === previewFy && i.invoice_number === typedInvoiceNumber
+    );
+
+  // Firms of the selected customer: the parent plus its child firm records.
+  const groupFirms = [
+    customers[effectiveCustomerId],
+    ...Object.values(customers).filter(
+      (c) => c.parent_customer_id === effectiveCustomerId && c.is_active
+    )
+  ].filter(Boolean);
+  const shareTotal = roundCurrency(
+    groupFirms.reduce((sum, firm) => sum + (firmShares[firm.id] ?? 0), 0)
+  );
+  // Whole-unit allocation for PCS/BOX; fractional only for KG/GRAM.
+  const firmAllocations = allocateFirmQuantities(
+    billableLines.map((l, index) => ({
+      productId: l.productId, unitId: l.billingUnitId, unitCode: l.billingUnitCode,
+      billQty: l.billQty
+    })),
+    groupFirms.map((firm) => ({ firmId: firm.id, share: firmShares[firm.id] ?? 0 }))
+  );
+  const qtyKey = (firmId: string, index: number) => `${firmId}::${index}`;
+  const qtyFor = (firmId: string, index: number): number => {
+    const override = firmQtyOverrides[qtyKey(firmId, index)];
+    if (override !== undefined) return override;
+    return firmAllocations.find((a) => a.firmId === firmId)?.quantities[index] ?? 0;
+  };
+  const activeFirms = groupFirms.filter((firm) => (firmShares[firm.id] ?? 0) > 0);
+  const qtyIssues = billableLines
+    .map((line, index) => {
+      const expected = isWeightUnit(line.billingUnitCode)
+        ? roundCurrency(line.billQty)
+        : Math.round(line.billQty);
+      const assigned = roundCurrency(
+        activeFirms.reduce((sum, firm) => sum + qtyFor(firm.id, index), 0)
+      );
+      return Math.abs(assigned - expected) <= 0.01
+        ? null
+        : `${line.productName}: ${assigned} of ${expected} ${line.billingUnitCode}`;
+    })
+    .filter(Boolean) as string[];
+  const splitReady =
+    splitAcrossFirms &&
+    groupFirms.length > 1 &&
+    Math.abs(shareTotal - 100) < 0.01 &&
+    qtyIssues.length === 0;
+
+  useEffect(() => {
+    const initial: Record<string, number> = {};
+    for (const firm of groupFirms) initial[firm.id] = firm.id === effectiveCustomerId ? 100 : 0;
+    setFirmShares(initial);
+    setFirmQtyOverrides({});
+  }, [effectiveCustomerId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A different billing window means different lines — drop stale overrides.
+  useEffect(() => setFirmQtyOverrides({}), [billingPeriodStart, billingPeriodEnd]);
 
   // Challan breakdown rows (brought-forward group first, then period challans).
   const challanRows = netting.lines.flatMap((line) => [
@@ -230,17 +390,17 @@ export const BillingView: React.FC<BillingViewProps> = ({
             {t('billing.period')}
           </Label>
           <div className="grid grid-cols-2 gap-2">
-            <Input
-              type="date"
+            <DateInput
               value={billingPeriodStart}
-              onChange={(e) => setBillingPeriodStart(e.target.value)}
+              onChange={setBillingPeriodStart}
               className="font-mono"
+              ariaLabel="Billing period start"
             />
-            <Input
-              type="date"
+            <DateInput
               value={billingPeriodEnd}
-              onChange={(e) => setBillingPeriodEnd(e.target.value)}
+              onChange={setBillingPeriodEnd}
               className="font-mono"
+              ariaLabel="Billing period end"
             />
           </div>
           <div className="text-[11px] text-muted-foreground mt-1">
@@ -253,17 +413,111 @@ export const BillingView: React.FC<BillingViewProps> = ({
             <Calendar className="w-3.5 h-3.5 text-muted-foreground" />
             {t('billing.invoiceDate')}
           </Label>
-          <Input
-            type="date"
-            required
+          <DateInput
             value={invoiceDate}
             max={kolkataCalendarDay(new Date())}
-            onChange={(e) => e.target.value && setInvoiceDate(e.target.value)}
+            onChange={(iso) => iso && setInvoiceDate(iso)}
             className="w-full font-mono"
+            ariaLabel="Invoice date"
           />
           <div className="text-[11px] text-muted-foreground mt-1">
             {t('billing.fyBackdate', { fy: previewFy })}
           </div>
+          <div className="mt-2">
+            <Label className="mb-1">Invoice Number (optional)</Label>
+            <Input
+              type="text"
+              value={invoiceNumberOverride}
+              disabled={splitAcrossFirms}
+              onChange={(e) => setInvoiceNumberOverride(e.target.value)}
+              placeholder={`Auto: ${previewNext}`}
+              className={`w-full font-mono ${duplicateInvoiceNumber ? 'border-destructive focus:border-destructive' : ''}`}
+              aria-invalid={duplicateInvoiceNumber}
+            />
+            {duplicateInvoiceNumber ? (
+              <div className="mt-1 text-[10px] font-semibold text-destructive" role="alert">
+                Invoice number {typedInvoiceNumber} already exists in FY {previewFy}. Choose another.
+              </div>
+            ) : (
+              <div className="text-[10px] text-muted-foreground mt-0.5">
+                Leave blank for the next in series, or type a missing number to reuse it.
+              </div>
+            )}
+          </div>
+
+          {groupFirms.length > 1 && (
+            <div className="mt-2 border-t border-border pt-2">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={splitAcrossFirms}
+                  onChange={(e) => setSplitAcrossFirms(e.target.checked)}
+                />
+                <span className="font-semibold text-foreground">Split invoice across firms</span>
+              </label>
+              {splitAcrossFirms && (
+                <div className="mt-2 space-y-1">
+                  {groupFirms.map((firm) => (
+                    <div key={firm.id} className="border-b border-border/60 pb-1.5 last:border-b-0">
+                      <div className="flex items-center gap-2">
+                        <span className="flex-1 truncate text-[10px]">
+                          {firm.firm_label ? `${firm.firm_label} — ` : ''}{firm.customer_name}
+                          <span className="text-muted-foreground"> ({firm.gst_number || 'N/A'})</span>
+                        </span>
+                        <Input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.01"
+                          value={firmShares[firm.id] ?? 0}
+                          onChange={(e) => {
+                            setFirmShares({ ...firmShares, [firm.id]: Number(e.target.value) });
+                            setFirmQtyOverrides({});
+                          }}
+                          className="w-20 text-right font-mono"
+                          aria-label={`Share for ${firm.customer_name}`}
+                        />
+                        <span className="text-[10px] text-muted-foreground">%</span>
+                      </div>
+                      {billableLines.length > 0 && (
+                        <div className="mt-1 ml-3 space-y-0.5">
+                          {billableLines.map((line, index) => (
+                            <div key={`${line.productId}-${line.billingUnitId}`} className="flex items-center gap-2">
+                              <span className="flex-1 truncate text-[10px] text-muted-foreground">
+                                {line.productName} ({line.billingUnitCode})
+                              </span>
+                              <Input
+                                type="number"
+                                min="0"
+                                step={isWeightUnit(line.billingUnitCode) ? '0.01' : '1'}
+                                value={qtyFor(firm.id, index)}
+                                onChange={(e) =>
+                                  setFirmQtyOverrides({
+                                    ...firmQtyOverrides,
+                                    [qtyKey(firm.id, index)]: Number(e.target.value)
+                                  })
+                                }
+                                className="w-20 text-right font-mono"
+                                aria-label={`Quantity for ${firm.customer_name} — ${line.productName}`}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  <div className={`text-[10px] font-semibold ${splitReady ? 'text-emerald-700' : 'text-destructive'}`}>
+                    Total: {shareTotal.toFixed(2)}% {Math.abs(shareTotal - 100) < 0.01 ? '✓' : '— must be 100%'}
+                  </div>
+                  {qtyIssues.length > 0 && (
+                    <div className="text-[10px] font-semibold text-destructive" role="alert">
+                      Quantities must total the net bill: {qtyIssues.join('; ')}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div>
@@ -357,7 +611,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
                           )}
                         </TD>
                         <TD rowSpan={g.rows.length} className="font-mono text-[11px] text-muted-foreground align-top">
-                          {new Date(head.date).toLocaleDateString()}
+                          {formatDateDMY(head.date)}
                         </TD>
                         <TD rowSpan={g.rows.length} className="align-top">
                           <Badge variant={head.kind === 'RETURN' ? 'warning' : 'success'} size="sm">
@@ -567,10 +821,50 @@ export const BillingView: React.FC<BillingViewProps> = ({
             />
           </div>
 
+          <div className="flex justify-between py-1 border-b border-border">
+            <span className="text-muted-foreground">Discount (% of bill)</span>
+            <Input
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              value={appliedDiscountPercent}
+              onChange={(e) => {
+                setDiscountMode('percent');
+                setDiscountInput(Number(e.target.value));
+              }}
+              className="w-24 text-right font-mono"
+              aria-label="Invoice discount percent"
+            />
+          </div>
+
+          <div className="flex justify-between py-1 border-b border-border">
+            <span className="text-muted-foreground">Discount (₹ amount)</span>
+            <Input
+              type="number"
+              min="0"
+              step="0.01"
+              value={estimatedDiscountAmount}
+              onChange={(e) => {
+                setDiscountMode('amount');
+                setDiscountInput(Number(e.target.value));
+              }}
+              className="w-24 text-right font-mono"
+              aria-label="Invoice discount amount"
+            />
+          </div>
+
           <div className="flex justify-between py-2 border-t-2 border-b-2 border-foreground text-sm font-bold text-foreground">
-            <span>{t('billing.grandTotal')}</span>
+            <span>{appliedDiscountPercent > 0 ? 'Original Total' : t('billing.grandTotal')}</span>
             <span className="font-mono">{formatINR(estimatedTotals.grandTotal)}</span>
           </div>
+
+          {appliedDiscountPercent > 0 && (
+            <div className="flex justify-between py-2 border-b-2 border-foreground text-sm font-bold text-emerald-800 dark:text-emerald-300">
+              <span>Net Payable</span>
+              <span className="font-mono">{formatINR(estimatedNetPayable)}</span>
+            </div>
+          )}
 
           {unpriced.length > 0 && (
             <Alert tone="destructive">
@@ -583,7 +877,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           <div className="flex gap-2">
             <Button
               onClick={() => handleGenerateInvoice(false)}
-              disabled={billableLines.length === 0 || unpriced.length > 0 || isCreating}
+              disabled={billableLines.length === 0 || unpriced.length > 0 || isCreating || duplicateInvoiceNumber || (splitAcrossFirms && !splitReady)}
               variant="primary"
               size="md"
               className="flex-1 py-2.5 shadow-2xs"
@@ -593,7 +887,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
             </Button>
             <Button
               onClick={() => handleGenerateInvoice(true)}
-              disabled={billableLines.length === 0 || unpriced.length > 0 || isCreating}
+              disabled={billableLines.length === 0 || unpriced.length > 0 || isCreating || duplicateInvoiceNumber || (splitAcrossFirms && !splitReady)}
               variant="secondary"
               size="md"
               className="py-2.5 px-3 shadow-2xs"

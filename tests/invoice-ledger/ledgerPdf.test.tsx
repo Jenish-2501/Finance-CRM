@@ -3,6 +3,7 @@ import type jsPDF from 'jspdf';
 import { buildInvoiceModeDoc, invoiceDocFilename } from '../../src/utils/invoiceDocs';
 import { buildInvoiceLedgerModel } from '../../src/utils/invoiceLedger';
 import { PRINT_FONT } from '../../src/utils/pdfDocuments';
+import { invoiceDisplayNumber } from '../../src/utils/invoiceNumber';
 import { formatINR, roundCurrency } from '../../src/utils/calculations';
 import type { useAccountingStore as useAccountingStoreType } from '../../src/store/accountingStore';
 
@@ -23,8 +24,8 @@ const now = () => new Date().toISOString();
 const at = (day: string) => new Date(`${day}T06:00:00.000Z`).toISOString();
 const tick = () => new Promise((r) => setTimeout(r, 3));
 
-// Same money string the PDF prints (rs() is the builder's private ₹ → "Rs. " swap).
-const rsOf = (n: number) => formatINR(n).replace(/₹/g, 'Rs. ');
+// Same grouped number the PDF prints (no "Rs." prefix on invoice/ledger paper).
+const rsOf = (n: number) => formatINR(n, false);
 
 // jsPDF's WinAnsi text runs live in the PDF string literals; NUL bytes appear
 // only when a non-WinAnsi char (e.g. "≈") forced a UTF-16-style run. Strip
@@ -192,35 +193,33 @@ describe('invoice challan ledger documents', () => {
     const text = pdfText(buildInvoiceModeDoc(invoice, items, payments, allocations, 'invoice', s));
     expect(text).toContain('TAX INVOICE');
     expect(text).not.toContain('CHALLAN LEDGER');
-    expect(invoiceDocFilename(invoice, 'invoice')).toBe(`Invoice-${invoice.invoice_number}.pdf`);
+    expect(invoiceDocFilename(invoice, 'invoice')).toBe(`Invoice-${invoiceDisplayNumber(invoice).replace(/[^a-z0-9-_]+/gi, '-')}.pdf`);
   });
 
   it('the ledger document lists both challans, both types, and the net', () => {
     const { invoice, items, payments, allocations, s } = pieces();
     const text = pdfText(buildInvoiceModeDoc(invoice, items, payments, allocations, 'ledger', s));
     expect(text).toContain('CHALLAN LEDGER');
-    expect(text).toContain('DELIVERY');
-    expect(text).toContain('RETURN');
+    expect(text).toContain('Qty (Kg.)');
+    expect(text).toContain('Rate');
+    expect(text).toContain('Amount');
     expect(text).toContain('CH-L-A1');
     expect(text).toContain('RS-L-A1');
-    expect(text).toContain('NET QUANTITY BILLED');
+    expect(text).toContain('Total Bill');
     expect(text).toContain(invoice.invoice_number);
     // Piece-mapped rows print their conversion under the product name —
     // the movements rows (LED-B delivery + return) AND the net-billed
     // summary row: 3 notes on the ledger paper.
     expect(text.split('1 Pcs = 500 g').length - 1).toBe(3);
-    // Quantities print in the movement's own units, plus KG weights for the
-    // piece-mapped PCS rows (100 PCS × 500 g = 50 KG). Return rows lead with
-    // a minus — the paper itself shows what came back.
+    // Quantities print in the movement's own units; return rows lead with a
+    // minus and their extended amount is negative too.
     expect(text).toContain('500');
-    expect(text).toContain('-200');
-    expect(text).toContain('-40');
-    expect(text).toContain('50 KG');
-    expect(text).toContain('-20 KG');
-    // Merged cells: each challan spans two product rows, so its reference
-    // prints exactly ONCE (a repeated ref would mean the rowSpan collapsed).
-    expect(text.split('CH-L-A1').length - 1).toBe(1);
-    expect(text.split('RS-L-A1').length - 1).toBe(1);
+    expect(text).toContain('-40 PCS');
+    expect(text).toContain('-8,000.00');
+    expect(text).toContain('20,000.00');
+    // Every challan row prints its reference (no rowSpan merging now).
+    expect(text.split('CH-L-A1').length - 1).toBe(2);
+    expect(text.split('RS-L-A1').length - 1).toBe(2);
     // Outstanding summary: previous months pending month-wise + this bill's
     // own row, closing with ONE total — everything still to settle till now.
     expect(text).toContain('OUTSTANDING SUMMARY');
@@ -230,12 +229,10 @@ describe('invoice challan ledger documents', () => {
     );
     expect(text).toContain(rsOf(febTotal));
     expect(text).toContain('03/2026 (This Bill)');
-    expect(text).toContain('Total - Previous Months');
-    expect(text).toContain('Total Pending Till Now');
     expect(text).toContain(rsOf(roundCurrency(febTotal + invoice.grand_total)));
     // ASCII-only theme: the ≈ glyph never enters the PDF (WinAnsi garbage).
     expect(text).not.toContain('≈');
-    expect(invoiceDocFilename(invoice, 'ledger')).toBe(`ChallanLedger-${invoice.invoice_number}.pdf`);
+    expect(invoiceDocFilename(invoice, 'ledger')).toBe(`ChallanLedger-${invoiceDisplayNumber(invoice).replace(/[^a-z0-9-_]+/gi, '-')}.pdf`);
   });
 
   it('prints the enlarged non-challan type scale', () => {
@@ -244,17 +241,17 @@ describe('invoice challan ledger documents', () => {
 
     // Movement rows (challan refs) and the per-line summary use the body size.
     const challan = textRuns(doc, 'CH-L-A1');
-    expect(challan).toHaveLength(1);
-    expect(challan[0].size).toBe(PRINT_FONT.body);
+    expect(challan.length).toBeGreaterThanOrEqual(1);
+    for (const run of challan) expect(run.size).toBe(PRINT_FONT.body);
 
     const product = textRuns(doc, 'Ledger PCS Widget');
     expect(product.length).toBeGreaterThanOrEqual(1);
     for (const run of product) expect(run.size).toBe(PRINT_FONT.body);
 
     // Section headings follow the same scale.
-    const label = textRuns(doc, 'NET QUANTITY BILLED (DELIVERY - RETURN)');
+    const label = textRuns(doc, 'CHALLAN LEDGER');
     expect(label).toHaveLength(1);
-    expect(label[0].size).toBe(PRINT_FONT.label);
+    expect(label[0].size).toBe(9);
   });
 
   it('a first-of-history bill shows only its month row and the pending total', () => {
@@ -275,8 +272,6 @@ describe('invoice challan ledger documents', () => {
     expect(text).toContain('OUTSTANDING SUMMARY');
     expect(text).toContain('02/2026 (This Month)');
     expect(text).not.toContain('02/2026 (This Bill)'); // 2 unsettled bills share the month
-    expect(text).not.toContain('Total - Previous Months'); // nothing older is pending
-    expect(text).toContain('Total Pending Till Now');
     const monthDue = roundCurrency(
       s.getInvoiceOutstanding(f1Id).outstanding + s.getInvoiceOutstanding(f2Id).outstanding
     );
@@ -290,7 +285,7 @@ describe('invoice challan ledger documents', () => {
     const text = pdfText(doc);
     expect(text).toContain('CHALLAN LEDGER');
     expect(text).toContain('TAX INVOICE');
-    expect(invoiceDocFilename(invoice, 'both')).toBe(`Invoice-Ledger-${invoice.invoice_number}.pdf`);
+    expect(invoiceDocFilename(invoice, 'both')).toBe(`Invoice-Ledger-${invoiceDisplayNumber(invoice).replace(/[^a-z0-9-_]+/gi, '-')}.pdf`);
   });
 
   it('prints the business order number on the invoice and its challan ledger', () => {

@@ -8,8 +8,10 @@ import {
   InvoiceItem,
   InvoicePayment
 } from '../types/database';
-import { formatINR, formatBoxPcsQty, numberToWordsINR, roundCurrency, BoxPcsDisplay, boxPcsQuantityLines } from './calculations';
+import { formatINR, formatBoxPcsQty, numberToWordsINR, roundCurrency, BoxPcsDisplay, boxPcsQuantityLines, formatDateDMY } from './calculations';
 import { InvoiceLedgerModel, ledgerWeightCell } from './invoiceLedger';
+import { invoiceDisplayNumber } from './invoiceNumber';
+import { invoiceDiscountAmount, invoiceNetPayable } from './invoiceDiscount';
 
 // ---------------------------------------------------------------------------
 // Ledger Counter PDF theme (mirrors DESIGN.md: ink-on-paper, mono figures)
@@ -27,6 +29,9 @@ const MARGIN = 14;
 const PAGE_W = 210;
 
 const rs = (n: number) => formatINR(n).replace(/₹/g, 'Rs. ');
+// Money on the Indian invoice/ledger paper is understood to be rupees — print
+// the grouped number only, with no Rs. prefix in amount/rate columns.
+const num = (n: number) => formatINR(n, false);
 // Piece-mapped rows carry their conversion on the paper itself: the product
 // name gets a second line "1 Pcs = 500 g", so the Qty and Weight columns read
 // as one statement — "100 pieces of 500 g = 50 KG" — without anyone needing
@@ -37,11 +42,7 @@ const str = (v: unknown, fallback = 'N/A') => {
   const s = String(v ?? '').trim();
   return s ? s : fallback;
 };
-const fmtDate = (iso?: string) => {
-  if (!iso) return 'N/A';
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? 'N/A' : d.toLocaleDateString();
-};
+const fmtDate = (iso?: string) => formatDateDMY(iso || '') || 'N/A';
 
 /** Address without a duplicated trailing city ("Ring Road surat" + "Surat"). Exported for screen parity. */
 export function formatAddress(address?: string, city?: string, state?: string, postal?: string): string {
@@ -535,232 +536,256 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   // bank block (the store billed it at rate 0; payment comes via the
   // Payments tab, like any invoice).
   const isCash = invoice.document_type === 'CASH_MEMO';
+  const bank = invoice.bank_snapshot;
+  const activePayments = payments.filter((p) => p.status === 'ACTIVE');
+  const activePaid = activePayments.reduce((sum, p) => sum + p.amount, 0);
 
-  // Invoice header, scaled up from the old compact metrics after client
-  // feedback that the printed paper read too small. The line spacing scales
-  // with the type so rows never collide; 8-10 item lines still fit one A4.
-  let y = businessHeader(doc, {
-    name: str(biz.business_name || biz.legal_name, 'Business'),
-    sub:
-      biz.legal_name &&
-      biz.legal_name.trim() &&
-      biz.legal_name.trim() !== (biz.business_name || '').trim()
-        ? biz.legal_name.trim()
-        : '',
-    address: `${str(biz.address, '')} ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}`.trim(),
-    metaLines: [
-      // CASH_MEMO: no GST identity on the paper at all — not the business
-      // GSTIN/PAN, not the customer's, no place-of-supply (that block is
-      // GST-law machinery a cash memo doesn't carry).
-      ...(isCash
-        ? []
-        : [`GSTIN: ${str(biz.gst_number)}  |  PAN: ${str(biz.pan)}`]),
-      `Phone: ${str(biz.phone)}  |  Email: ${str(biz.email)}`,
-      ...(str(biz.order_number, '') || str(input.businessOrderNumber, '')
-        ? [`Order No: ${str(biz.order_number, '') || str(input.businessOrderNumber, '')}`]
-        : [])
-    ],
-    stamp: isCash ? 'CASH MEMO' : 'TAX INVOICE',
-    metaRight: [
-      [isCash ? 'Memo No:' : 'Invoice No:', str(invoice.invoice_number)],
-      ['Billing Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`],
-      ...(isCash
-        ? []
-        : [['Place of Supply:', `${str(cust.state)} (${str(cust.state_code)})`] as [string, string]])
-    ]
-  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: INVOICE_FONT.header });
+  // Attached letterhead: subject line, devotional heading, large BUSINESS NAME
+  // from the frozen snapshot, static "Mfg. of" line and address, phone on the
+  // right, and a TAX INVOICE / CASH MEMO stamp.
+  const title = str(biz.business_name || biz.legal_name, 'Business');
+  const jurisdiction = str(biz.city || biz.state, 'Surat');
+  const invoiceDateText = (iso?: string) => formatDateDMY(iso || '') || 'N/A';
+  doc.setTextColor(...MUTED);
+  doc.setFont(SANS, 'normal');
+  doc.setFontSize(INVOICE_FONT.billTo);
+  doc.text(`Subject to ${jurisdiction} Jurisdiction`, MARGIN, 13);
+  const orderNo = str(biz.order_number, '') || str(input.businessOrderNumber, '');
+  doc.text(
+    `Ph.No: ${str(biz.phone, '-')}${orderNo ? ` | Order No: ${orderNo}` : ''}`,
+    PAGE_W - MARGIN,
+    13,
+    { align: 'right' }
+  );
+  doc.setTextColor(...INK);
+  doc.setFontSize(8);
+  doc.text('SHRII GANESHAY NAMAH', PAGE_W / 2, 19, { align: 'center' });
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(12.5 * INVOICE_FONT.header);
+  doc.text(title.toUpperCase(), PAGE_W / 2, 28, { align: 'center' });
+  doc.setFont(SANS, 'normal');
+  doc.setFontSize(INVOICE_FONT.billTo);
+  doc.text('Mfg. of : All Type Of Embroidery Fancy Kasab Jari And Polyester', PAGE_W / 2, 35, { align: 'center' });
+  doc.text(
+    `${str(biz.address, '')}, ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}`,
+    PAGE_W / 2,
+    41,
+    { align: 'center' }
+  );
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(10);
+  doc.text(isCash ? 'CASH MEMO' : 'TAX INVOICE', PAGE_W - MARGIN, 48, { align: 'right' });
+  doc.setDrawColor(...LINE);
+  doc.setLineWidth(0.3);
+  doc.line(MARGIN, 50, PAGE_W - MARGIN, 50);
 
-  // Bill-to: one ruled full-width cell (the Gujarati nickname REPLACES the
-  // English name inline — the first cell line holds a same-height placeholder
-  // and the shaped image is drawn over it; falls back to English when
-  // absent). The old right-hand "Inventory Allocation Audit Link" column is
-  // GONE from the paper for BOTH document types — challan links live on the
-  // challan ledger, which remains the per-invoice audit surface.
-  const custAddr = `${str(cust.address, '')} ${str(cust.city, '')}, ${str(cust.state, '')} - ${str(cust.postal_code, '')}`.trim();
-  // Party name ALWAYS prints in English on the invoice. The frozen Gujarati
-  // nickname stays in the snapshot for the challan/booklet, which has its own
-  // bilingual requirement, but the tax invoice's bill-to block is English.
+  // Party block on the left (customer number acts as the "M/3," prefix) and
+  // the number/date box on the right.
+  const custAddress = doc.splitTextToSize(
+    `Address: ${str(cust.address, '')} ${str(cust.city, '')}, ${str(cust.state, '')} - ${str(cust.postal_code, '')}`,
+    92
+  ) as string[];
+  const custLines = [
+    `Party Name: ${str(cust.customer_name)}`,
+    `Mobile: ${str(cust.mobile, '-')}`,
+    ...custAddress
+  ];
+  if (!isCash) custLines.push(`GST No: ${str(cust.gst_number, 'N/A / Unregistered')}`);
+  doc.setFont(SANS, 'normal');
+  doc.setFontSize(INVOICE_FONT.billTo);
+  doc.setTextColor(...INK);
+  custLines.forEach((line, i) => doc.text(line, MARGIN, 56 + i * 5));
+  doc.setDrawColor(...LINE);
+  doc.rect(112, 51, PAGE_W - MARGIN - 112, 15);
+  doc.text(`${isCash ? 'Memo No:' : 'Invoice No:'} ${invoiceDisplayNumber(invoice)}`, 115, 56);
+  doc.text(`Date: ${invoiceDateText(invoice.invoice_date)}`, 115, 62);
+  let y = Math.max(74, 58 + custLines.length * 5);
+
+  // Item grid in the attached six-column form: No / Product Name / HSN Code /
+  // Qty (Kg.) / Rate / Amount. A line's quantity is converted to KG when the
+  // product has a weight mapping (or is already KG/GRAM); otherwise the real
+  // quantity and unit are printed so nothing is misrepresented.
+  // A line's quantity prints in its own unit, with a second KG column for
+  // weight-billed products (derived from the piece-weight mapping).
+  // A weight-billed line stores KG; show the piece count in Qty and the
+  // converted weight in Qty (Kg.) so both are visible at a glance.
+  const qtyCell = (it: InvoiceItem & { gramsPerPiece?: number; boxPcs?: BoxPcsDisplay }) => {
+    const uom = str(it.uom_snapshot, 'PCS').trim().toUpperCase();
+    if (uom === 'KG' && it.gramsPerPiece) {
+      return `${roundCurrency((it.quantity * 1000) / it.gramsPerPiece)} PCS`;
+    }
+    return formatBoxPcsQty(it.quantity, str(it.uom_snapshot, 'PCS'), it.boxPcs);
+  };
+  const kgCell = (it: InvoiceItem & { gramsPerPiece?: number; boxPcs?: BoxPcsDisplay }) => {
+    const uom = str(it.uom_snapshot, 'PCS').trim().toUpperCase();
+    if (uom === 'KG') return `${roundCurrency(it.quantity)} KG`;
+    if (uom === 'GRAM') return `${roundCurrency(it.quantity / 1000)} KG`;
+    if (it.gramsPerPiece && (uom === 'PCS' || uom === 'KG')) {
+      return `${roundCurrency((it.quantity * it.gramsPerPiece) / 1000)} KG`;
+    }
+    return '-';
+  };
+  const itemBody: string[][] = items.map((it, idx) => [
+    String(idx + 1),
+    withPcsNote(str(it.product_name_snapshot), it.gramsPerPiece),
+    str(it.hsn_snapshot, '-'),
+    qtyCell(it),
+    kgCell(it),
+    num(it.unit_price),
+    num(it.line_total)
+  ]);
+  // Data-driven rows only — the attached reference has no filler rows.
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
-    head: [['BILLED TO (CUSTOMER SNAPSHOT)']],
-    body: [[
-      // CASH_MEMO: customer GSTIN/PAN never prints on a cash memo.
-      isCash
-        ? `${str(cust.customer_name)}\n${custAddr}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`
-        : `${str(cust.customer_name)}\n${custAddr}\nGSTIN: ${str(cust.gst_number, 'N/A / Unregistered')}  |  PAN: ${str(cust.pan, 'N/A')}\nContact: ${str(cust.mobile, '-')} | ${str(cust.email, '-')}`,
+    head: [['No', 'Product Name', 'HSN Code', 'Qty', 'Qty (Kg.)', 'Rate', 'Amount']],
+    body: itemBody,
+    foot: [[
+      { content: 'Total', colSpan: 6, styles: { halign: 'right' as const, fontStyle: 'bold' as const } },
+      num(isCash ? invoice.subtotal : invoice.taxable_amount)
     ]],
     theme: 'grid',
-    styles: { font: SANS, fontSize: INVOICE_FONT.billTo, textColor: INK, cellPadding: 1.6, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { fontStyle: 'bold', fontSize: INVOICE_FONT.billToHead, textColor: [255, 255, 255], fillColor: INK },
-  });
-  y = tableEndY(doc) + 3;
-
-  // Line items: ruled Excel-style grid, dark header, strict numeric alignment.
-  // Cash memos drop the GST% column — a zero-GST memo shouldn't show a tax
-  // column at all.
-  const gstCol = !isCash;
-  const span = gstCol ? 8 : 7;
-  // Column widths are budgeted for the larger 7.5pt figures (a 16-character
-  // "Rs. 12,34,567.89" must never wrap); the description column absorbs the
-  // difference and wraps long product names instead.
-  const itemColumnStyles = {
-    0: { halign: 'center' as const, cellWidth: 6 },
-    2: { cellWidth: 15 },
-    3: { halign: 'right' as const, cellWidth: 17 },
-    4: { halign: 'right' as const, cellWidth: 9 },
-    5: { halign: 'right' as const, cellWidth: 23 },
-    6: { halign: 'right' as const, cellWidth: 28 },
-    ...(gstCol ? { 7: { halign: 'center' as const, cellWidth: 9 } } : {}),
-    [gstCol ? 8 : 7]: { halign: 'right' as const, fontStyle: 'bold' as const, cellWidth: 31 },
-  };
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    head: [
-      [
-        '#', 'Item Description', 'HSN', 'Qty', 'UOM', 'Unit Price', 'Taxable',
-        ...(gstCol ? ['GST%'] : []), 'Line Total'
-      ]
-    ],
-    body: items.map((it, idx) => [
-      String(idx + 1),
-      withPcsNote(str(it.product_name_snapshot), it.gramsPerPiece),
-      str(it.hsn_snapshot),
-      formatBoxPcsQty(it.quantity, str(it.uom_snapshot, 'PCS'), it.boxPcs),
-      str(it.uom_snapshot),
-      rs(it.unit_price),
-      rs(it.taxable_amount),
-      ...(gstCol ? [`${it.gst_rate}%`] : []),
-      rs(it.line_total)
-    ]),
-    theme: 'grid',
-    styles: { font: MONO, fontSize: INVOICE_FONT.item, textColor: INK, cellPadding: 0.8, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { font: MONO, fontSize: INVOICE_FONT.itemHead, fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
-    columnStyles: itemColumnStyles,
-  });
-  y = tableEndY(doc) + 3;
-
-  // Totals: same 9-column grid as the items table so every money figure
-  // aligns strictly under Line Total; grand total carried in a filled row.
-  const activePayments = payments.filter((p) => p.status === 'ACTIVE');
-  const totalPaid = activePayments.reduce((s, p) => s + p.amount, 0);
-  const outstanding = invoice.status === 'CANCELLED' ? 0 : Math.max(0, invoice.grand_total - totalPaid);
-  const totalRate = items.length > 0 ? items[0].gst_rate : 0;
-  const halfRate = totalRate / 2;
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    body: [
-      // CASH_MEMO: nothing on the paper is "taxable" — the same figure
-      // labels as Subtotal instead.
-      [{ content: isCash ? 'Subtotal:' : 'Taxable Amount:', colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.taxable_amount)],
-      ...(invoice.cgst > 0
-        ? [[{ content: `CGST (${halfRate}%):`, colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.cgst)]]
-        : []),
-      ...(invoice.sgst > 0
-        ? [[{ content: `SGST (${halfRate}%):`, colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.sgst)]]
-        : []),
-      ...(invoice.igst > 0
-        ? [[{ content: `IGST (${totalRate}%, Inter-state):`, colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.igst)]]
-        : []),
-      ...(invoice.other_charges > 0
-        ? [[{ content: 'Other / Freight Charges:', colSpan: span, styles: { halign: 'right' as const } }, rs(invoice.other_charges)]]
-        : []),
-      [{ content: 'Grand Total:', colSpan: span, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } }, { content: rs(invoice.grand_total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }],
-      [{ content: 'Total Amount Paid:', colSpan: span, styles: { halign: 'right' as const } }, rs(totalPaid)],
-      [{ content: 'Outstanding Balance:', colSpan: span, styles: { halign: 'right' as const, fontStyle: 'bold' as const } }, { content: rs(outstanding), styles: { fontStyle: 'bold' as const } }],
-    ],
-    theme: 'grid',
-    styles: { font: MONO, fontSize: INVOICE_FONT.totals, textColor: INK, cellPadding: 0.8, lineColor: LINE, lineWidth: 0.25 },
-    columnStyles: itemColumnStyles,
-  });
-  y = tableEndY(doc) + 3;
-
-  // Amount in words: ruled box, not floating text.
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    body: [[`Amount in Words: ${numberToWordsINR(invoice.grand_total)}`]],
-    theme: 'grid',
-    styles: { font: SANS, fontSize: INVOICE_FONT.amountWords, fontStyle: 'bold', textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
-  });
-  y = tableEndY(doc) + 3;
-
-  // Bank + notes: ruled label/value grid. Cash memos carry no bank block —
-  // they were settled in cash at the counter; notes still print.
-  const bank = invoice.bank_snapshot;
-  if (isCash) {
-    if (invoice.notes) {
-      autoTable(doc, {
-        startY: y,
-        margin: { left: MARGIN, right: MARGIN },
-        body: [[{ content: `Notes: ${invoice.notes}`, styles: { fontStyle: 'italic' as const, halign: 'left' as const } }]],
-        theme: 'grid',
-        styles: { font: SANS, fontSize: INVOICE_FONT.note, textColor: INK, cellPadding: 2, lineColor: LINE, lineWidth: 0.25 },
-      });
-      y = tableEndY(doc) + 3;
+    styles: { font: MONO, fontSize: INVOICE_FONT.item, textColor: INK, cellPadding: 1, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { font: MONO, fontSize: INVOICE_FONT.itemHead, fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    footStyles: { font: MONO, fontSize: INVOICE_FONT.totals, fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: 9 },
+      1: { cellWidth: 52 },
+      2: { cellWidth: 20 },
+      3: { halign: 'right', cellWidth: 24 },
+      4: { halign: 'right', cellWidth: 22 },
+      5: { halign: 'right', cellWidth: 22 },
+      6: { halign: 'right', cellWidth: 33, fontStyle: 'bold' }
     }
+  });
+  y = tableEndY(doc) + 4;
+
+  // Split totals strip: blank bank/cheque fields on the left, tax + net amount
+  // on the right, exactly as the attached stationery lays them out.
+  const halfRate = roundCurrency((items[0]?.gst_rate || 0) / 2);
+  const totalRate = items[0]?.gst_rate || 0;
+  if (!isCash) {
+    doc.setFont(SANS, 'normal');
+    doc.setFontSize(INVOICE_FONT.bank);
+    doc.setTextColor(...INK);
+    ['Bank Name : ______________', 'Cheque No.: ______________', 'Date : ______________'].forEach(
+      (line, i) => doc.text(line, MARGIN, y + 4 + i * 5)
+    );
+  }
+  const discountAmt = invoiceDiscountAmount(invoice);
+  const netPayable = invoiceNetPayable(invoice);
+  const discountPct = invoice.discount_percent ?? 0;
+  const totalsBody: string[][] = [];
+  if (isCash) {
+    totalsBody.push(['Subtotal:', num(invoice.subtotal)]);
+    if (discountAmt > 0) {
+      totalsBody.push(['Original Amount:', num(invoice.grand_total)]);
+      totalsBody.push([`Discount (${discountPct}%):`, `- ${num(discountAmt)}`]);
+      totalsBody.push(['Net Payable:', num(netPayable)]);
+    }
+    totalsBody.push(['Outstanding Balance:', num(Math.max(0, netPayable - activePaid))]);
   } else {
+    if (invoice.cgst > 0) totalsBody.push([`CGST (${halfRate}%)`, num(invoice.cgst)]);
+    if (invoice.sgst > 0) totalsBody.push([`SGST (${halfRate}%)`, num(invoice.sgst)]);
+    if (invoice.igst > 0) totalsBody.push([`IGST (${totalRate}%, Inter-state)`, num(invoice.igst)]);
+    if (invoice.other_charges > 0) totalsBody.push(['Other / Freight Charges', num(invoice.other_charges)]);
+    if (discountAmt > 0) {
+      totalsBody.push(['Original Amount:', num(invoice.grand_total)]);
+      totalsBody.push([`Discount (${discountPct}%):`, `- ${num(discountAmt)}`]);
+    }
+    totalsBody.push([discountAmt > 0 ? 'Net Payable' : 'Net Amount', num(netPayable)]);
+  }
+  autoTable(doc, {
+    startY: y,
+    margin: { left: isCash ? MARGIN : 105, right: MARGIN },
+    body: totalsBody,
+    theme: 'grid',
+    styles: { font: MONO, fontSize: INVOICE_FONT.totals, textColor: INK, cellPadding: 1.1, lineColor: LINE, lineWidth: 0.25 },
+    columnStyles: { 0: { cellWidth: isCash ? 100 : 52 }, 1: { halign: 'right', fontStyle: 'bold' } },
+    didParseCell: (d) => {
+      if (d.section === 'body' && /Net Amount|Net Payable|Original Amount|Outstanding Balance/.test(String(d.cell.raw ?? ''))) {
+        d.cell.styles.fontStyle = 'bold';
+      }
+    }
+  });
+  y = tableEndY(doc) + 3;
+
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(INVOICE_FONT.amountWords);
+  doc.setTextColor(...INK);
+  doc.text(`In Word: ${numberToWordsINR(netPayable)}`, MARGIN, y + 4);
+  y += 6;
+  if (invoice.notes) {
+    const noteLines = doc.splitTextToSize(`Notes: ${invoice.notes}`, PAGE_W - 2 * MARGIN) as string[];
+    noteLines.forEach((line, i) => doc.text(line, MARGIN, y + 4 + i * 3.5));
+    y += 4 + noteLines.length * 3.5;
+  }
+
+  // Bank details: only on a tax invoice; a cash memo was settled at the counter.
+  if (!isCash) {
     autoTable(doc, {
       startY: y,
-      margin: { left: MARGIN, right: MARGIN },
-      head: [['BANK REMITTANCE DETAILS (PERSISTED SNAPSHOT)', '']],
+      margin: { left: MARGIN, right: 105 },
       body: [
         ['Bank Name', str(bank.bank_name)],
-        ['A/C Number', str(bank.bank_account_number)],
         ['IFSC Code', str(bank.ifsc)],
-        ['Branch', str(bank.branch)],
-        ...(invoice.notes ? [[{ content: 'Notes', styles: { fontStyle: 'italic' as const } }, invoice.notes]] : []),
+        ['Account Number', str(bank.bank_account_number)],
+        ['State Code', str(biz.state_code)],
+        ['GST No', str(biz.gst_number)]
       ],
       theme: 'grid',
-      styles: { font: MONO, fontSize: INVOICE_FONT.bank, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
-      headStyles: { fontStyle: 'bold', fontSize: INVOICE_FONT.bankHead, textColor: [255, 255, 255], fillColor: INK },
-      columnStyles: { 0: { cellWidth: 62 }, 1: { cellWidth: 'auto' } },
+      styles: { font: MONO, fontSize: INVOICE_FONT.bank, textColor: INK, cellPadding: 1, lineColor: LINE, lineWidth: 0.25 },
+      columnStyles: { 0: { cellWidth: 38 } }
     });
     y = tableEndY(doc) + 3;
   }
 
-  if (activePayments.length > 0) {
-    y = sectionLabel(doc, 'Payment Receipts Applied Against This Invoice', y);
-    autoTable(doc, {
-      startY: y,
-      margin: { left: MARGIN, right: MARGIN },
-      head: [['Date', 'Method', 'Reference', 'Amount']],
-      body: activePayments.map((p) => [
-        fmtDate(p.payment_date),
-        str(p.payment_method),
-        `#${str(p.reference_number)}`,
-        rs(p.amount)
-      ]),
-      theme: 'grid',
-      styles: { font: MONO, fontSize: INVOICE_FONT.payments, textColor: INK, cellPadding: 1.5, lineColor: LINE, lineWidth: 0.25 },
-      headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
-      columnStyles: { 3: { halign: 'right', fontStyle: 'bold' } }
-    });
-    y = tableEndY(doc) + 3;
-  }
+  // The attached stationery has no payment-receipts annex — collections are
+  // tracked in the Payments register, not on the invoice paper.
 
-  // Footer sign-off
-  if (y > 255) {
+  if (y > 232) {
     doc.addPage();
     y = 16;
   }
+
+  // Static terms, then the stationery sign-off box.
+  doc.setFont(SANS, 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(...INK);
+  doc.text('Terms & Conditions:', MARGIN, y + 3);
+  const terms = [
+    '1. Goods once sold will not be taken back.',
+    '2. We Reserve right of recovery before due date at any time.',
+    '3. Payment to be made by A/C Payee Cheque/Draft only.',
+    '4. Interest at 30% p.a. will be charged for late payments.',
+    '5. We Reserve the right of recovery at any time before the due date of bill.',
+    '6. Any complaints regarding goods should be made within 7 days from receipt.',
+    '7. Personally selected goods will not be taken back.'
+  ];
+  terms.forEach((line, i) => doc.text(line, MARGIN, y + 7 + i * 3.1));
+  y += 7 + terms.length * 3.1 + 2;
+
+  // Leave two to three empty ruled rows before the sign-off block, as on the
+  // stationery reference — the authorised-signatory lines sit lower on paper.
+  y += 10;
+  if (y > 260) {
+    doc.addPage();
+    y = 20;
+  }
+  doc.setDrawColor(...FAINT);
+  doc.setLineWidth(0.3);
+  doc.line(MARGIN, y, PAGE_W - MARGIN, y);
   doc.setFont(SANS, 'normal');
   doc.setFontSize(INVOICE_FONT.footer);
   doc.setTextColor(...MUTED);
-  doc.text('This is a computer generated invoice requiring no physical signature.', MARGIN, y + 12);
-  doc.text('Authorised Signatory', PAGE_W - MARGIN, y + 4, { align: 'right' });
-  doc.setDrawColor(...FAINT);
-  doc.setLineWidth(0.3);
-  doc.line(PAGE_W - MARGIN - 55, y + 8, PAGE_W - MARGIN, y + 8);
-  doc.setFontSize(INVOICE_FONT.footerSub);
-  doc.text(str(biz.business_name).substring(0, 40), PAGE_W - MARGIN, y + 12, { align: 'right' });
-
-  if (!input.skipFooterStamp) {
-    stampFooter(doc, isCash ? 'Maruti Infotech - Cash Memo' : 'Maruti Infotech - Tax Invoice', str(invoice.invoice_number));
-    drawWatermark(doc, input.logoDataUrl, 210, 297);
-  }
+  doc.text('E.& O.E.', MARGIN, y + 5);
+  doc.text(`Subject to ${jurisdiction} Jurisdiction`, MARGIN, y + 10);
+  doc.text(`Receiver's Sign : ______________`, MARGIN, y + 15);
+  doc.text(`Prepared By : ______________`, MARGIN, y + 20);
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(INVOICE_FONT.footer);
+  doc.text(`FOR ${title}`, PAGE_W - MARGIN, y + 5, { align: 'right' });
+  doc.text('AUTHORIZED SIGNATORY', PAGE_W - MARGIN, y + 12, { align: 'right' });
   return doc;
 }
 
@@ -776,6 +801,8 @@ export interface InvoiceLedgerPdfInput {
   business: BusinessSettings;
   /** GSTIN / mobile / city one-liner under the customer name. */
   customerMeta?: string;
+  /** Customer number for the A/C No box (invoice snapshot wins; live fallback). */
+  customerNumber?: string;
   customerGujaratiName?: string;
   logoDataUrl?: string;
   /** Draw into an existing A4 doc (combined ledger + invoice). */
@@ -786,257 +813,213 @@ export interface InvoiceLedgerPdfInput {
 
 export function buildInvoiceLedgerPdf(input: InvoiceLedgerPdfInput): jsPDF {
   const { model, invoice } = input;
+  const netPayable = invoiceNetPayable(invoice);
+  const discountAmt = invoiceDiscountAmount(invoice);
   const doc = input.reuseDoc ?? new jsPDF({ unit: 'mm', format: 'a4' });
   if (input.reuseDoc) doc.addPage();
   const biz = input.business;
-  const bizPhone = str(biz.phone, '');
-  const bizOrder = str(biz.order_number, '');
-  // CASH_MEMO: the ledger rides with the memo and carries no GST identity —
-  // no business GSTIN/PAN line, GST-jargon labels relabelled to plain money
-  // terms (the invoice part already strips its own via buildInvoicePdf).
   const isCash = invoice.document_type === 'CASH_MEMO';
+  const bizOrder = str(biz.order_number, '');
+  const title = str(biz.business_name || biz.legal_name, 'Business');
+  const partyNo = str(invoice.customer_snapshot.customer_number, str(input.customerNumber, '-'));
+  const dmy = (iso?: string) => formatDateDMY(iso || '') || 'N/A';
+  const from = dmy(invoice.billing_period_start);
+  const to = dmy(invoice.billing_period_end);
 
-  let y = businessHeader(doc, {
-    name: str(biz.business_name || biz.legal_name, 'Business'),
-    sub:
-      biz.legal_name &&
-      biz.legal_name.trim() &&
-      biz.legal_name.trim() !== (biz.business_name || '').trim()
-        ? biz.legal_name.trim()
-        : '',
-    address: `${str(biz.address, '')} ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}`.trim(),
-    metaLines: [
-      ...(isCash ? [] : [`GSTIN: ${str(biz.gst_number)}  |  PAN: ${str(biz.pan)}`]),
-      ...(bizPhone ? [`Phone: ${bizPhone}`] : []),
-      ...(bizOrder ? [`Order No: ${bizOrder}`] : [])
-    ],
-    stamp: 'CHALLAN LEDGER',
-    metaRight: [
-      [isCash ? 'Memo No:' : 'Invoice No:', str(invoice.invoice_number)],
-      ['Period:', `${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')}`]
-    ]
-  }, { width: PAGE_W, margin: MARGIN, compact: true, top: 12, fontScale: INVOICE_FONT.header });
-
-  // Party name on the ledger prints in English — the Gujarati nickname is
-  // reserved for the delivery challan booklet.
-  y = sectionCustomerLine(doc, y, model.customerName, str(input.customerMeta, ''), null, PRINT_FONT.label);
+  // Attached statement letterhead: A/C No box, business name/address, phone,
+  // billing period and print date, then the party line.
+  doc.setTextColor(...INK);
+  doc.setFont(SANS, 'normal');
+  doc.setFontSize(8);
+  doc.text('A/C No', MARGIN + 2, 15);
+  doc.setDrawColor(...LINE);
+  doc.setLineWidth(0.3);
+  doc.rect(MARGIN, 11, 32, 14);
+  // A/C No box: grow the customer number to fill the cell, shrinking only when
+  // a long number would overflow. Vertically centred so it sits inside the box.
+  doc.setFont(SANS, 'bold');
+  const acBox = { x: MARGIN, y: 11, w: 32, h: 14 };
+  let partyFontSize = 17;
+  doc.setFontSize(partyFontSize);
+  while (doc.getTextWidth(partyNo) > acBox.w - 2 && partyFontSize > 7) {
+    partyFontSize -= 0.5;
+    doc.setFontSize(partyFontSize);
+  }
+  doc.text(partyNo, acBox.x + acBox.w / 2, acBox.y + acBox.h / 2, {
+    align: 'center',
+    baseline: 'middle'
+  });
+  doc.setFontSize(8);
+  doc.text(
+    `Contact: ${str(biz.phone, '-')}${bizOrder ? `  |  Order No: ${bizOrder}` : ''}`,
+    PAGE_W - MARGIN,
+    15,
+    { align: 'right' }
+  );
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(9);
+  doc.text(isCash ? 'CASH MEMO LEDGER' : 'CHALLAN LEDGER', PAGE_W - MARGIN, 20, { align: 'right' });
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(12.5 * INVOICE_FONT.header);
+  doc.text(title.toUpperCase(), PAGE_W / 2, 20, { align: 'center' });
   doc.setFont(SANS, 'normal');
   doc.setFontSize(PRINT_FONT.meta);
-  doc.setTextColor(...MUTED);
-  y += 1;
+  doc.text(
+    `${str(biz.address, '')}, ${str(biz.city, '')}, ${str(biz.state, '')} - ${str(biz.postal_code, '')}`,
+    PAGE_W / 2,
+    27,
+    { align: 'center' }
+  );
+  doc.setDrawColor(...LINE);
+  doc.line(MARGIN, 30, PAGE_W - MARGIN, 30);
+  doc.text(`From : ${from}   To : ${to}`, MARGIN, 35);
+  doc.setFont(SANS, 'bold');
+  doc.text(`Party Name:- ${str(model.customerName)} - ${partyNo}`, MARGIN, 41);
+  // Party contact details follow the name — no print date / GSTIN / invoice
+  // number on this statement (the A/C No box already carries the party code).
+  const snapshot = invoice.customer_snapshot;
+  doc.setFont(SANS, 'normal');
+  doc.text(`Mobile: ${str(snapshot.mobile, '-')}`, MARGIN, 46);
+  const addressLines = doc.splitTextToSize(
+    `Address: ${formatAddress(snapshot.address, snapshot.city, snapshot.state, snapshot.postal_code)}`,
+    PAGE_W - 2 * MARGIN
+  ) as string[];
+  addressLines.forEach((line, i) => doc.text(line, MARGIN, 51 + i * 5));
+  const ledgerStartY = Math.max(56, 51 + addressLines.length * 5 + 2);
 
-  // Challan movements — brought-forward rows first (pre-period challans that
-  // shaped the net), then the period's own challans in date order. Rows of
-  // the SAME challan share one merged Date / Challan No. / Type cell, so a
-  // multi-product challan reads as one group ("in this challan these products
-  // moved"). Returned quantities carry a leading minus so the paper itself
-  // shows what came back.
-  const qtyCell = (n: number) => String(roundCurrency(n));
-  // Box-packed BOX quantities print as whole boxes + loose pieces ("50 BOX" /
-  // "3 PCS") instead of a fractional "50.15 BOX". UOM keeps its own column, so
-  // whole quantities stay bare numbers.
-  const splitQtyCell = (qty: number, box?: BoxPcsDisplay | null) => {
-    const lines = boxPcsQuantityLines(qty, box);
-    if (!lines) return qtyCell(qty);
-    return lines.map((l) => `${roundCurrency(l.qty)} ${l.unit}`).join('\n');
-  };
-  type LedgerRow = InvoiceLedgerModel['rows'][number];
-  const signedQty = (r: LedgerRow) =>
-    splitQtyCell(r.kind === 'RETURN' ? -r.quantity : r.quantity, r.boxPcs);
-  type ChallanCell = string | { content: string; rowSpan?: number; colSpan?: number; styles?: Record<string, unknown> };
-  const bfRows = model.rows.filter((r) => r.broughtForward);
-  const periodRows = model.rows.filter((r) => !r.broughtForward);
-  const challanBody: ChallanCell[][] = [];
-  if (bfRows.length > 0) {
-    challanBody.push([{
-      content: `Brought forward - challans dated outside ${str(invoice.billing_period_start, '-')} to ${str(invoice.billing_period_end, '-')} that shape this bill`,
-      colSpan: 7,
-      styles: { halign: 'left', fontStyle: 'bold', fillColor: WASH, textColor: MUTED }
-    }]);
-  }
-  // One visual group per challan: the first row carries merged (rowSpan)
-  // Date / Challan No. / Type cells; its sibling product rows fill only the
-  // remaining columns.
-  const signedWeightCell = (r: LedgerRow) => {
-    const cell = ledgerWeightCell(r.weightKg);
-    return r.kind === 'RETURN' && r.weightKg !== null ? `-${cell}` : cell;
-  };
-  // Piece-mapped rows carry their conversion on the paper itself — see the
-  // module-level `withPcsNote` (the same note the tax invoice lines print).
-  const pushChallanGroups = (rows: LedgerRow[]) => {
-    let i = 0;
-    while (i < rows.length) {
-      let j = i;
-      while (j < rows.length && rows[j].challanRef === rows[i].challanRef && rows[j].kind === rows[i].kind) j++;
-      const span = j - i;
-      challanBody.push([
-        { content: fmtDate(rows[i].date), rowSpan: span },
-        { content: rows[i].challanRef, rowSpan: span },
-        { content: rows[i].kind, rowSpan: span },
-        withPcsNote(rows[i].productName, rows[i].gramsPerPiece),
-        signedQty(rows[i]),
-        rows[i].unitCode,
-        signedWeightCell(rows[i])
-      ]);
-      for (let k = i + 1; k < j; k++) {
-        challanBody.push([
-          withPcsNote(rows[k].productName, rows[k].gramsPerPiece),
-          signedQty(rows[k]),
-          rows[k].unitCode,
-          signedWeightCell(rows[k])
-        ]);
-      }
-      i = j;
+  // Challan movement rows: challan number, date, product, quantity, rate and
+  // the extended amount. Returns carry a negative quantity and amount.
+  const rateOf = (productId: string) =>
+    model.summaries.find((s) => s.productId === productId)?.rate ?? 0;
+  const qtyText = (quantity: number, unitCode: string, gramsPerPiece: number | null) => {
+    if (unitCode.trim().toUpperCase() === 'KG' && gramsPerPiece) {
+      return `${roundCurrency((quantity * 1000) / gramsPerPiece)} PCS`;
     }
+    return `${roundCurrency(quantity)} ${unitCode}`;
   };
-  pushChallanGroups(bfRows);
-  pushChallanGroups(periodRows);
-
+  const kgText = (quantity: number, unitCode: string, gramsPerPiece: number | null) => {
+    const uom = unitCode.trim().toUpperCase();
+    if (uom === 'KG') return `${roundCurrency(quantity)} KG`;
+    if (uom === 'GRAM') return `${roundCurrency(quantity / 1000)} KG`;
+    if (gramsPerPiece) return `${roundCurrency((quantity * gramsPerPiece) / 1000)} KG`;
+    return '-';
+  };
+  const challanBody: string[][] = model.rows.map((r) => {
+    const signed = r.kind === 'RETURN' ? -r.quantity : r.quantity;
+    const rate = rateOf(r.productId);
+    return [
+      r.challanRef,
+      dmy(r.date),
+      withPcsNote(r.productName, r.gramsPerPiece),
+      qtyText(signed, r.unitCode, r.gramsPerPiece),
+      kgText(signed, r.unitCode, r.gramsPerPiece),
+      num(rate),
+      num(roundCurrency(signed * rate))
+    ];
+  });
+  let y = ledgerStartY;
   autoTable(doc, {
     startY: y,
     margin: { left: MARGIN, right: MARGIN },
-    head: [['Date', 'Challan / Slip No.', 'Type', 'Product', 'Qty', 'UOM', 'Weight']],
+    head: [['Challan No', 'Date', 'Product', 'Qty', 'Qty (Kg.)', 'Rate', 'Amount']],
     body: challanBody.length > 0
       ? challanBody
-      : [['', '', '', 'No challan movements linked to this invoice', '', '', '']],
+      : [['', '', 'No challan movements linked to this invoice', '', '', '', '']],
+    foot: [[
+      { content: isCash ? 'Subtotal:' : discountAmt > 0 ? 'Net Payable' : 'Total Bill', colSpan: 6, styles: { halign: 'right' as const, fontStyle: 'bold' as const } },
+      num(netPayable)
+    ]],
     theme: 'grid',
-    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: { top: 0.7, right: 1.2, bottom: 0.7, left: 1.2 }, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { font: MONO, fontSize: PRINT_FONT.label, fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    footStyles: { font: MONO, fontSize: PRINT_FONT.body, fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
     columnStyles: {
-      0: { cellWidth: 22 },
-      1: { cellWidth: 26 },
-      2: { cellWidth: 19 },
-      4: { halign: 'right', fontStyle: 'bold' },
-      5: { cellWidth: 12 },
-      6: { cellWidth: 24, halign: 'right' }
+      0: { cellWidth: 18 },
+      1: { cellWidth: 22 },
+      2: { cellWidth: 50 },
+      3: { halign: 'right', cellWidth: 20 },
+      4: { halign: 'right', cellWidth: 20 },
+      5: { halign: 'right', cellWidth: 20 },
+      6: { halign: 'right', cellWidth: 32, fontStyle: 'bold' }
     }
+  });
+  y = tableEndY(doc) + 5;
+
+  // Lower left: product-wise quantity x rate. Lower right: month-wise amounts.
+  const po = model.previousOutstanding;
+  const summaryQtyText = (qty: number, box?: BoxPcsDisplay | null) => {
+    const lines = boxPcsQuantityLines(qty, box);
+    return lines ? lines.map((l) => `${roundCurrency(l.qty)} ${l.unit}`).join('\n') : String(roundCurrency(qty));
+  };
+  const leftBody: string[][] = model.summaries.map((s) => {
+    const weightBilled = s.unitCode.trim().toUpperCase() === 'KG' || Boolean(s.gramsPerPiece);
+    const qty = weightBilled && s.gramsPerPiece
+      ? `${roundCurrency((s.netQty * 1000) / s.gramsPerPiece)} PCS`
+      : summaryQtyText(s.netQty, s.boxPcs);
+    return [
+      withPcsNote(s.productName, s.gramsPerPiece),
+      qty,
+      weightBilled ? `${roundCurrency(s.netQty)} KG` : '-',
+      num(s.rate),
+      num(s.taxableValue)
+    ];
+  });
+  autoTable(doc, {
+    startY: y,
+    margin: { left: MARGIN, right: 105 },
+    head: [['Product', 'Qty', 'Qty (Kg.)', 'Rate', 'Amount']],
+    body: leftBody.length > 0 ? leftBody : [['No billed products', '', '', '', '']],
+    foot: [[
+      { content: isCash ? 'Subtotal:' : discountAmt > 0 ? 'Net Payable' : 'Total', colSpan: 4, styles: { halign: 'right' as const, fontStyle: 'bold' as const } },
+      { content: num(netPayable), styles: { fontStyle: 'bold' as const } }
+    ]],
+    theme: 'grid',
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { font: MONO, fontSize: PRINT_FONT.label, fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    footStyles: { fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    columnStyles: {
+      0: { cellWidth: 32 },
+      1: { halign: 'right', cellWidth: 16 },
+      2: { halign: 'right', cellWidth: 16 },
+      3: { halign: 'right', cellWidth: 14 },
+      4: { halign: 'right', cellWidth: 13 }
+    }
+  });
+
+  const monthBody: string[][] = [
+    ...po.months.map((m) => [m.label, num(m.outstanding)]),
+    ...(po.currentMonth ? [[po.currentMonth.label, num(po.currentMonth.outstanding)]] : [])
+  ];
+  y = sectionLabel(doc, 'OUTSTANDING SUMMARY', y, 112, PRINT_FONT.label);
+  autoTable(doc, {
+    startY: y,
+    margin: { left: 112, right: MARGIN },
+    head: [['Month', 'Amount']],
+    body: monthBody.length > 0 ? monthBody : [['-', num(0)]],
+    foot: [[
+      { content: 'Total', styles: { fontStyle: 'bold' as const } },
+      { content: num(po.totalPending), styles: { halign: 'right' as const, fontStyle: 'bold' as const } }
+    ]],
+    theme: 'grid',
+    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1, lineColor: LINE, lineWidth: 0.25 },
+    headStyles: { font: MONO, fontSize: PRINT_FONT.label, fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    footStyles: { fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
+    columnStyles: { 0: { cellWidth: 40 }, 1: { halign: 'right', cellWidth: 44 } }
   });
   y = tableEndY(doc) + 6;
 
-  // Billing summary — per invoice line: net quantity ties to the money.
-  // Cash memos drop the GST word "Taxable Value" for plain "Amount" — the
-  // whole line value is the amount, nothing is extracted for tax.
-  y = sectionLabel(doc, 'Net Quantity Billed (Delivery - Return)', y, MARGIN, PRINT_FONT.label);
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    head: [['Product', 'Delivered', 'Returned', 'Net', 'UOM', 'Rate', isCash ? 'Amount' : 'Taxable Value']],
-    body: model.summaries.map((s) => [
-      withPcsNote(s.productName, s.gramsPerPiece),
-      splitQtyCell(s.deliveredQty, s.boxPcs),
-      splitQtyCell(s.returnedQty, s.boxPcs),
-      splitQtyCell(s.netQty, s.boxPcs),
-      s.unitCode,
-      rs(s.rate),
-      rs(s.taxableValue)
-    ]),
-    foot: [[
-      { content: 'Total', colSpan: 5, styles: { halign: 'right', fontStyle: 'bold', fillColor: WASH } },
-      { content: rs(model.totalTaxable), styles: { fontStyle: 'bold', fillColor: WASH } }
-    ]],
-    theme: 'grid',
-    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
-    headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
-    footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
-    columnStyles: {
-      0: { cellWidth: 50 },
-      1: { cellWidth: 18, halign: 'right' },
-      2: { cellWidth: 18, halign: 'right' },
-      3: { cellWidth: 18, halign: 'right', fontStyle: 'bold' },
-      4: { cellWidth: 12 },
-      5: { cellWidth: 26, halign: 'right' },
-      6: { cellWidth: 40, halign: 'right' }
-    }
-  });
-  y = tableEndY(doc) + 4;
-
-  // Money tie-out: the same totals the document's invoice/cash memo carries
-  // (cash memos label the figure Subtotal — see buildInvoicePdf).
-  autoTable(doc, {
-    startY: y,
-    margin: { left: MARGIN, right: MARGIN },
-    body: [
-      [{ content: isCash ? 'Subtotal:' : 'Taxable Amount:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.taxable_amount)],
-      ...(invoice.cgst > 0
-        ? [[{ content: 'CGST:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.cgst)]]
-        : []),
-      ...(invoice.sgst > 0
-        ? [[{ content: 'SGST:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.sgst)]]
-        : []),
-      ...(invoice.igst > 0
-        ? [[{ content: 'IGST (Inter-state):', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.igst)]]
-        : []),
-      ...(invoice.other_charges > 0
-        ? [[{ content: 'Other / Freight Charges:', colSpan: 4, styles: { halign: 'right' as const } }, rs(invoice.other_charges)]]
-        : []),
-      [{ content: 'Grand Total:', colSpan: 4, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } }, { content: rs(invoice.grand_total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }]
-    ],
-    theme: 'grid',
-    styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.2, lineColor: LINE, lineWidth: 0.25 },
-    columnStyles: { 0: { cellWidth: 130 }, 1: { halign: 'right' } }
-  });
-  y = tableEndY(doc) + 4;
-
-  // Outstanding summary — the collection aid: month-wise unsettled balance
-  // from bills older than this one, then this bill's own row, closing with
-  // ONE high-level number: the total still to settle till now, this bill
-  // included. Whoever holds the ledger never has to add anything up.
-  const po = model.previousOutstanding;
-  if (po.months.length > 0 || po.currentMonth) {
-    y = sectionLabel(doc, 'Outstanding Summary (Previous Months + This Bill)', y, MARGIN, PRINT_FONT.label);
-    autoTable(doc, {
-      startY: y,
-      margin: { left: MARGIN, right: MARGIN },
-      head: [['Month', 'Bills', 'Yet To Settle']],
-      body: [
-        ...po.months.map((m) => [m.label, String(m.invoiceCount), rs(m.outstanding)]),
-        ...(po.currentMonth
-          ? [[
-              { content: po.currentMonth.label, styles: { fontStyle: 'bold' as const } },
-              { content: String(po.currentMonth.invoiceCount), styles: { fontStyle: 'bold' as const, halign: 'right' as const } },
-              { content: rs(po.currentMonth.outstanding), styles: { fontStyle: 'bold' as const, halign: 'right' as const } }
-            ]]
-          : [])
-      ],
-      foot: [
-        ...(po.months.length > 0
-          ? [[
-              { content: 'Total - Previous Months', colSpan: 2, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } },
-              { content: rs(po.total), styles: { fontStyle: 'bold' as const, fillColor: WASH } }
-            ]]
-          : []),
-        [
-          { content: 'Total Pending Till Now', colSpan: 2, styles: { halign: 'right' as const, fontStyle: 'bold' as const, fillColor: WASH } },
-          { content: rs(po.totalPending), styles: { fontStyle: 'bold' as const, fillColor: WASH } }
-        ]
-      ],
-      theme: 'grid',
-      styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
-      headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
-      footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
-      columnStyles: { 1: { halign: 'right' as const }, 2: { halign: 'right' as const } }
-    });
-    y = tableEndY(doc) + 4;
-  }
-
-  if (y > 250) {
+  if (y > 270) {
     doc.addPage();
     y = 16;
   }
-  doc.setFont(SANS, 'normal');
-  doc.setFontSize(PRINT_FONT.note);
-  doc.setTextColor(...MUTED);
-  doc.text('Challan-wise movement statement supporting the invoice quantity.', MARGIN, y + 12);
-  doc.text('Authorised Signatory', PAGE_W - MARGIN, y + 4, { align: 'right' });
-  doc.setDrawColor(...FAINT);
-  doc.setLineWidth(0.3);
-  doc.line(PAGE_W - MARGIN - 55, y + 8, PAGE_W - MARGIN, y + 8);
-  doc.setFontSize(PRINT_FONT.note);
-  doc.text(str(biz.business_name).substring(0, 40), PAGE_W - MARGIN, y + 12, { align: 'right' });
-
+  // In the merged "Both" document the wrapper stamps one shared footer on
+  // every page — don't draw a second one here or the two lines overlap.
   if (input.finalizeStamp !== false) {
-    stampFooter(doc, isCash ? 'Maruti Infotech - Cash Memo Ledger' : 'Maruti Infotech - Challan Ledger', str(invoice.invoice_number));
-    drawWatermark(doc, input.logoDataUrl, 210, 297);
+    doc.setFont(SANS, 'normal');
+    doc.setFontSize(PRINT_FONT.note);
+    doc.setTextColor(...MUTED);
+    doc.text(`Page No : ${doc.getNumberOfPages()}`, MARGIN, 290);
+    doc.text(isCash ? 'Cash Memo Ledger' : 'Challan Ledger', PAGE_W - MARGIN, 290, { align: 'right' });
   }
   return doc;
 }
@@ -1050,7 +1033,7 @@ export function buildInvoiceWithLedgerPdf(ledgerInput: InvoiceLedgerPdfInput, in
     ledgerInput.invoice.document_type === 'CASH_MEMO'
       ? 'Maruti Infotech - Cash Memo Ledger + Cash Memo'
       : 'Maruti Infotech - Challan Ledger + Tax Invoice',
-    str(ledgerInput.invoice.invoice_number)
+    invoiceDisplayNumber(ledgerInput.invoice)
   );
   drawWatermark(doc, ledgerInput.logoDataUrl, 210, 297);
   return doc;
@@ -1615,7 +1598,7 @@ export function buildMovementLedgerPdf(input: MovementLedgerPdfInput): jsPDF {
       theme: 'grid',
       styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
       headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
-      footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
+      footStyles: { fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
       columnStyles: {
         0: { cellWidth: 76 },
         1: { cellWidth: 22, halign: 'right' },
@@ -1699,24 +1682,24 @@ export function buildPartyPaymentReportPdf(input: PartyPaymentPdfInput): jsPDF {
         ])
       : [['', '', '', '', 'No parties to report yet', '', '']],
     foot: [[
-      { content: 'TOTAL', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: WASH } },
+      { content: 'TOTAL', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold', fillColor: [255, 255, 255] } },
       {
         content: rs(input.rows.reduce((s, r) => s + r.totalBilled, 0)),
-        styles: { fontStyle: 'bold', fillColor: WASH }
+        styles: { fontStyle: 'bold', fillColor: [255, 255, 255] }
       },
       {
         content: rs(input.rows.reduce((s, r) => s + r.totalPaid, 0)),
-        styles: { fontStyle: 'bold', fillColor: WASH }
+        styles: { fontStyle: 'bold', fillColor: [255, 255, 255] }
       },
       {
         content: rs(input.rows.reduce((s, r) => s + r.balance, 0)),
-        styles: { fontStyle: 'bold', fillColor: WASH }
+        styles: { fontStyle: 'bold', fillColor: [255, 255, 255] }
       }
     ]],
     theme: 'grid',
     styles: { font: MONO, fontSize: PRINT_FONT.body, textColor: INK, cellPadding: 1.8, lineColor: LINE, lineWidth: 0.25 },
     headStyles: { fontStyle: 'bold', textColor: [255, 255, 255], fillColor: INK },
-    footStyles: { fontStyle: 'bold', textColor: INK, fillColor: WASH },
+    footStyles: { fontStyle: 'bold', textColor: INK, fillColor: [255, 255, 255] },
     columnStyles: {
       0: { cellWidth: 8, halign: 'center' },
       1: { cellWidth: 39 },

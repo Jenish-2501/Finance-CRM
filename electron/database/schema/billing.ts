@@ -16,7 +16,9 @@ export const invoices = sqliteTable('invoices', {
   sgst: real('sgst').notNull(),
   igst: real('igst').notNull(),
   otherCharges: real('other_charges').notNull(),
-  grandTotal: real('grand_total').notNull(),
+  grandTotal: real('grand_total').notNull(), // ORIGINAL bill (before concession)
+  discountPercent: real('discount_percent').notNull().default(0), // v26: whole-bill % concession
+  discountAmount: real('discount_amount').notNull().default(0), // v26: grandTotal × percent / 100
   customerSnapshot: text('customer_snapshot').notNull(), // JSON
   businessSnapshot: text('business_snapshot').notNull(), // JSON
   bankSnapshot: text('bank_snapshot').notNull(), // JSON

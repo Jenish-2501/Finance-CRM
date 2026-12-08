@@ -22,9 +22,9 @@ describe('challan creation form', () => {
   it('offers a date and starts with no product or quantity preselected', () => {
     const dialog = openDispatchModal();
 
-    const date = dialog.querySelector<HTMLInputElement>('input[type="date"]');
+    const date = dialog.querySelector<HTMLInputElement>('input[aria-label="Challan date"]');
     expect(date).not.toBeNull();
-    expect(date!.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(date!.value).toMatch(/^\d{2}-\d{2}-\d{4}$/);
 
     const product = dialog.querySelector<HTMLSelectElement>('select');
     expect(product!.value).toBe('');
@@ -50,8 +50,8 @@ describe('challan creation form', () => {
 
   it('puts the chosen date on the generated challan and its stock movements', async () => {
     const dialog = openDispatchModal();
-    const date = dialog.querySelector<HTMLInputElement>('input[type="date"]')!;
-    fireEvent.change(date, { target: { value: '2026-11-24' } });
+    const date = dialog.querySelector<HTMLInputElement>('input[aria-label="Challan date"]')!;
+    fireEvent.change(date, { target: { value: '24-11-2026' } });
 
     const product = dialog.querySelector<HTMLSelectElement>('select')!;
     const option = Array.from(product.options).find((o) => o.value)!;

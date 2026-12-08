@@ -41,6 +41,7 @@ export const gu: EnDictionary = {
     pricing: "ગ્રાહક ભાવ",
     invoices: "ઇન્વોઇસ",
     payments: "ચુકવણીઓ",
+    discounts: "પાર્ટી ડિસ્કાઉન્ટ",
     ledger: "ગ્રાહક ખાતાવહી",
     customerCredit: "ગ્રાહક ક્રેડિટ",
     customers: "ગ્રાહકો",

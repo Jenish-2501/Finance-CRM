@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Alert, Button, Input, Label, Select, Textarea } from '../ui';
+import { Alert, Button, Input, DateInput, Label, Select, Textarea } from '../ui';
 import { Invoice, InvoiceCustomerInventoryAllocation, InvoiceItem } from '../../types/database';
 import { useAccountingStore } from '../../store/accountingStore';
-import { calculateLineItemFinancials, formatINR, getCustomerStateCode, roundCurrency } from '../../utils/calculations';
+import { calculateLineItemFinancials, formatINR, getCustomerStateCode, roundCurrency, formatDateDMY, kolkataCalendarDay } from '../../utils/calculations';
 import { useT } from '../../i18n';
+import { invoiceDisplayNumber } from '../../utils/invoiceNumber';
+import { resolveDiscountInput, invoiceNetPayable } from '../../utils/invoiceDiscount';
 
 interface InvoiceEditModalProps {
   invoice: Invoice;
@@ -51,6 +53,13 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
   const [customerId, setCustomerId] = useState(invoice.customer_id);
   const [dateStr, setDateStr] = useState(initialDate);
   const [otherCharges, setOtherCharges] = useState(String(invoice.other_charges));
+  const [discountInput, setDiscountInput] = useState(String(invoice.discount_percent ?? 0));
+  const [discountMode, setDiscountMode] = useState<'percent' | 'amount'>('percent');
+  const appliedDiscount = resolveDiscountInput(
+    toAmount(discountInput),
+    discountMode,
+    invoice.grand_total
+  );
   const [notes, setNotes] = useState(invoice.notes);
   const [lines, setLines] = useState<EditLine[]>(() =>
     [...items]
@@ -135,6 +144,8 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
           ? {}
           : { invoiceDate: `${dateStr}T00:00:00.000Z` }),
         otherCharges: roundCurrency(toAmount(otherCharges)),
+        discountPercent: appliedDiscount.percent,
+        discountAmount: appliedDiscount.amount,
         notes,
         ...(isFinalized
           ? {}
@@ -164,7 +175,7 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="font-mono font-bold text-foreground">#{invoice.invoice_number}</span>
+        <span className="font-mono font-bold text-foreground">#{invoiceDisplayNumber(invoice)}</span>
         <span className="text-muted-foreground">
           {t('invoices.editNumberLocked', { number: invoice.invoice_number })}
         </span>
@@ -212,15 +223,15 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
           <Label className="mb-1">{t('invoices.fDate')}</Label>
           {isFinalized ? (
             <div className="px-3 py-1.5 text-xs font-mono">
-              {new Date(invoice.invoice_date).toLocaleDateString()}
+              {formatDateDMY(invoice.invoice_date)}
             </div>
           ) : (
-            <Input
-              type="date"
+            <DateInput
               value={dateStr}
-              max={new Date().toISOString().slice(0, 10)}
-              onChange={(e) => setDateStr(e.target.value)}
+              max={kolkataCalendarDay(new Date())}
+              onChange={setDateStr}
               className="w-full font-mono"
+              ariaLabel="Invoice date"
             />
           )}
         </div>
@@ -351,6 +362,46 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
             onChange={(e) => setOtherCharges(e.target.value)}
             className="w-full text-right font-mono"
           />
+        </div>
+        <div>
+          <Label className="mb-1">Discount (% of bill)</Label>
+          <Input
+            type="number"
+            min="0"
+            max="100"
+            step="0.01"
+            value={appliedDiscount.percent}
+            onChange={(e) => {
+              setDiscountMode('percent');
+              setDiscountInput(e.target.value);
+            }}
+            className="w-full text-right font-mono"
+          />
+        </div>
+        <div>
+          <Label className="mb-1">Discount (₹ amount)</Label>
+          <Input
+            type="number"
+            min="0"
+            step="0.01"
+            value={appliedDiscount.amount}
+            onChange={(e) => {
+              setDiscountMode('amount');
+              setDiscountInput(e.target.value);
+            }}
+            className="w-full text-right font-mono"
+          />
+          <p className="text-[10px] text-muted-foreground mt-0.5">
+            {appliedDiscount.amount > 0
+              ? `Payable ${formatINR(
+                  invoiceNetPayable({
+                    ...invoice,
+                    discount_percent: appliedDiscount.percent,
+                    discount_amount: appliedDiscount.amount
+                  })
+                )}`
+              : 'No discount applied.'}
+          </p>
         </div>
         <div className="sm:col-span-2">
           <Label className="mb-1">{t('invoices.fNotes')}</Label>

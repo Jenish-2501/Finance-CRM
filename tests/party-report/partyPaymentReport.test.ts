@@ -120,9 +120,8 @@ describe('buildPartyPaymentRows — the party-wise payment model', () => {
     expect(betaRow.totalPaid).toBe(betaRow.totalBilled); // settled in full
     expect(betaRow.balance).toBe(0);
 
-    // A party with no bills still gets its row — all zeros.
-    const deltaRow = rows.find((r) => r.customerId === delta)!;
-    expect(deltaRow).toMatchObject({ billCount: 0, totalBilled: 0, totalPaid: 0, balance: 0 });
+    // A party with no bills and no payments is not reported at all.
+    expect(rows.find((r) => r.customerId === delta)).toBeUndefined();
   });
 
   it('rows come out sorted by party name (the PDF keeps that order)', () => {
@@ -145,9 +144,8 @@ describe('buildPartyPaymentRows — the party-wise payment model', () => {
     // Range covering the bill day only: billed 1000, the April payment is
     // outside → nothing collected yet in this window.
     const billRange = buildPartyPaymentRows({ ...args, from: billDay, to: billDay });
-    expect(billRange.find((r) => r.customerId === alpha)).toMatchObject({
-      billCount: 1, totalBilled: 1000, totalPaid: 0, balance: 1000
-    });
+    // No collections in this window → the party is not reported.
+    expect(billRange.find((r) => r.customerId === alpha)).toBeUndefined();
 
     // Range covering the payment month only: the bill is outside the window,
     // but the money WAS collected in it — balance is the period net (negative).
@@ -157,9 +155,9 @@ describe('buildPartyPaymentRows — the party-wise payment model', () => {
     });
 
     // Bounds are inclusive on both ends.
-    const inclusive = buildPartyPaymentRows({ ...args, from: billDay, to: '2099-12-31' });
+    const inclusive = buildPartyPaymentRows({ ...args, from: '2026-04-01', to: '2099-12-31' });
     expect(inclusive.find((r) => r.customerId === alpha)).toMatchObject({
-      billCount: 1, totalBilled: 1000
+      billCount: 1, totalBilled: 1000, totalPaid: 400
     });
   });
 });
@@ -209,13 +207,13 @@ describe('buildPartyPaymentRows — pure edge cases (crafted slices)', () => {
     expect(rows[0]).toMatchObject({ billCount: 2, totalBilled: 1500, totalPaid: 1000, balance: 500 });
   });
 
-  it('inactive parties are left out of the report', () => {
+  it('parties with no collections are left out of the report', () => {
     const rows = buildPartyPaymentRows({
       customers: { c1: cust('c1', 'Active Traders'), c2: cust('c2', 'Retired Traders', false) },
       invoices: { a: inv('a', 'c2', 800, 'FINALIZED') },
       payments: {}
     });
-    expect(rows.map((r) => r.customerName)).toEqual(['Active Traders']);
+    expect(rows).toEqual([]);
   });
 });
 

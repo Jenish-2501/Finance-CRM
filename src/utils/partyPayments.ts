@@ -1,8 +1,9 @@
 // ---------------------------------------------------------------------------
 // Party-wise payment report model (pure over store slices — no store import).
 //
-// One row per ACTIVE customer: how much was billed, how much has been
-// collected, and what is still to settle. This is the single source for BOTH
+// One row per ACTIVE customer WITH a collection in the window: how much was
+// billed, how much has been collected, and what is still to settle. Parties
+// with zero payments are omitted. This is the single source for BOTH
 // the Reports screen's party table and the one-PDF party payment report, so
 // the screen and the paper can never disagree.
 //
@@ -18,6 +19,7 @@
 // ---------------------------------------------------------------------------
 import { Customer, Invoice, InvoicePayment } from '../types/database';
 import { roundCurrency } from './calculations';
+import { invoiceNetPayable } from './invoiceDiscount';
 
 export interface PartyPaymentRow {
   customerId: string;
@@ -26,7 +28,7 @@ export interface PartyPaymentRow {
   mobile: string;
   /** FINALIZED bills of this party. */
   billCount: number;
-  /** Σ FINALIZED grand totals — the billed money. */
+  /** Σ FINALIZED net payable (grand total − discount) — the billed money. */
   totalBilled: number;
   /** Σ ACTIVE payments on those bills (all-time: clamped per bill). */
   totalPaid: number;
@@ -91,17 +93,21 @@ export function buildPartyPaymentRows(input: {
       if (inv.customer_id !== cust.id || inv.status !== 'FINALIZED') continue;
       if (ranged && !inRange(inv.invoice_date, range)) continue;
       billCount++;
-      billed = roundCurrency(billed + inv.grand_total);
+      const payable = invoiceNetPayable(inv);
+      billed = roundCurrency(billed + payable);
       if (!ranged) {
-        const paidHere = Math.min(paidByInvoice.get(inv.id) ?? 0, inv.grand_total);
+        const paidHere = Math.min(paidByInvoice.get(inv.id) ?? 0, payable);
         paid = roundCurrency(paid + paidHere);
-        balance = roundCurrency(balance + Math.max(0, roundCurrency(inv.grand_total - paidHere)));
+        balance = roundCurrency(balance + Math.max(0, roundCurrency(payable - paidHere)));
       }
     }
     if (ranged) {
       paid = paidByCustomer.get(cust.id) ?? 0;
       balance = roundCurrency(billed - paid);
     }
+    // Only parties that actually paid inside the selected window are reported.
+    // A party with bills but no collections (or no bills at all) is left out.
+    if (paid <= 0.005) continue;
     rows.push({
       customerId: cust.id,
       customerName: cust.customer_name,

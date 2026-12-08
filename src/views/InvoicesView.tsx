@@ -2,9 +2,11 @@ import React, { Fragment, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useAccountingStore } from '../store/accountingStore';
 import { Invoice, InvoiceStatus } from '../types/database';
-import { formatINR, formatBoxPcsQty, BoxPcsDisplay } from '../utils/calculations';
+import { formatINR, formatBoxPcsQty, BoxPcsDisplay, formatDateDMY } from '../utils/calculations';
 import { buildInvoiceLedgerModel } from '../utils/invoiceLedger';
 import { buildInvoiceModeDoc, invoiceDocFilename, docToBase64, InvoiceDocMode } from '../utils/invoiceDocs';
+import { invoiceDisplayNumber } from '../utils/invoiceNumber';
+import { invoiceDiscountAmount, invoiceNetPayable } from '../utils/invoiceDiscount';
 import { printPdfDocument } from '../utils/printDocument';
 import {
   Search,
@@ -158,6 +160,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const filteredInvoices = allInvoices.filter((inv) => {
     const matchesSearch =
       inv.invoice_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      invoiceDisplayNumber(inv).toLowerCase().includes(searchQuery.toLowerCase()) ||
       inv.customer_snapshot.customer_name.toLowerCase().includes(searchQuery.toLowerCase());
     const matchesStatus = statusFilter === 'ALL' || inv.status === statusFilter;
     return matchesSearch && matchesStatus;
@@ -186,7 +189,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   };
 
   const handleDelete = (inv: Invoice) => {
-    if (!window.confirm(t('invoices.deleteConfirm', { number: inv.invoice_number }))) return;
+    if (!window.confirm(t('invoices.deleteConfirm', { number: invoiceDisplayNumber(inv) }))) return;
     const result = deleteInvoice(inv.id);
     if (!result.success) {
       window.alert(result.error || t('invoices.errSave'));
@@ -426,11 +429,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           </button>
                         </TD>
                         <TD className="font-mono font-bold group-hover:text-foreground">
-                          {inv.invoice_number}
+                          {invoiceDisplayNumber(inv)}
                         </TD>
 
                       <TD className="font-mono text-muted-foreground text-[11px]">
-                        {new Date(inv.invoice_date).toLocaleDateString()}
+                        {formatDateDMY(inv.invoice_date)}
                       </TD>
 
                       <TD>
@@ -447,7 +450,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                       </TD>
 
                       <TD className="text-right font-mono font-bold">
-                        {formatINR(inv.grand_total)}
+                        <div>{formatINR(inv.grand_total)}</div>
+                        {invoiceDiscountAmount(inv) > 0 && (
+                          <div className="text-[10px] font-normal text-muted-foreground">
+                            Pay {formatINR(invoiceNetPayable(inv))} ({inv.discount_percent ?? 0}% off)
+                          </div>
+                        )}
                       </TD>
 
                       <TD className="text-right font-mono text-emerald-800 dark:text-emerald-300">
@@ -524,7 +532,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                               )}
                                             </TD>
                                             <TD rowSpan={g.rows.length} className="font-mono text-[11px] text-muted-foreground align-top">
-                                              {new Date(head.date).toLocaleDateString()}
+                                              {formatDateDMY(head.date)}
                                             </TD>
                                             <TD rowSpan={g.rows.length} className="align-top">
                                               <Badge variant={head.kind === 'RETURN' ? 'warning' : 'success'} size="sm">
@@ -601,7 +609,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         <Modal
           isOpen={Boolean(activeInvoiceId)}
           onClose={() => setActiveInvoiceId(null)}
-          title={t('invoices.modalTitle', { number: activeInvoice.invoice_number })}
+          title={t('invoices.modalTitle', { number: invoiceDisplayNumber(activeInvoice) })}
           subtitle={t('invoices.modalSubtitle', { name: activeInvoice.customer_snapshot.customer_name })}
           maxWidth="full"
         >
@@ -640,7 +648,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         <Modal
           isOpen={Boolean(editingInvoiceId)}
           onClose={() => setEditingInvoiceId(null)}
-          title={t('invoices.editTitle', { number: invoices[editingInvoiceId].invoice_number })}
+          title={t('invoices.editTitle', { number: invoiceDisplayNumber(invoices[editingInvoiceId]) })}
           subtitle={invoices[editingInvoiceId].customer_snapshot.customer_name}
           maxWidth="4xl"
         >

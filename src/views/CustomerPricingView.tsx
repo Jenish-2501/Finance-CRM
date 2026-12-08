@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { CustomerPicker, firstCustomerId, formatCustomerLabel } from '../components/common/CustomerPicker';
-import { formatINR, roundCurrency } from '../utils/calculations';
+import { formatINR, roundCurrency, formatDateTimeDMY } from '../utils/calculations';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { Button, Card, CardFooter, Input, Label, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
@@ -289,7 +289,7 @@ export const CustomerPricingView: React.FC = () => {
                   const prod = products[h.product_id];
                   return (
                     <TR key={h.id}>
-                      <TD className="font-mono text-[11px]">{new Date(h.changed_at).toLocaleString()}</TD>
+                      <TD className="font-mono text-[11px]">{formatDateTimeDMY(h.changed_at)}</TD>
                       <TD>{prod?.product_name || h.product_id}</TD>
                       <TD className="font-mono">{uoms[h.unit_id]?.code || h.unit_id}</TD>
                       <TD className="text-right font-mono">{h.old_price === null ? <span className="text-muted-foreground">{t('pricing.firstPrice')}</span> : formatINR(h.old_price)}</TD>

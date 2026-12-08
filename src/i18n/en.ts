@@ -41,6 +41,7 @@ export const en = {
     pricing: 'Customer Pricing',
     invoices: 'Invoices',
     payments: 'Payments',
+    discounts: 'Party Discounts',
     ledger: 'Customer Ledger',
     customerCredit: 'Customer Credit',
     customers: 'Customers',

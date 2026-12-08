@@ -19,6 +19,7 @@
 import { Invoice, InvoiceItem } from '../types/database';
 import { roundCurrency } from './calculations';
 import { inRange } from './partyPayments';
+import { invoiceDisplayNumber } from './invoiceNumber';
 
 export interface Gstr1B2bRow {
   gstin: string;
@@ -156,7 +157,7 @@ export function buildGstr1Model(input: {
         b2b.push({
           gstin: (inv.customer_snapshot.gst_number || '').trim(),
           receiverName: inv.customer_snapshot.customer_name || '',
-          invoiceNumber: inv.invoice_number,
+          invoiceNumber: invoiceDisplayNumber(inv),
           invoiceDate: gstr1DateDmy(inv.invoice_date),
           invoiceValue: roundCurrency(inv.grand_total),
           placeOfSupply: posLabel(inv),

@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { Fragment, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { Customer } from '../types/database';
-import { formatINR, getCustomerStateCode } from '../utils/calculations';
+import { formatINR, getCustomerStateCode, formatDateDMY, formatDateTimeDMY } from '../utils/calculations';
+import { invoiceDisplayNumber } from '../utils/invoiceNumber';
+import { invoiceDiscountAmount, invoiceNetPayable } from '../utils/invoiceDiscount';
 import {
   Plus,
   Search,
@@ -9,7 +11,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
-import { Button, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Alert, Input, Label, Textarea } from '../components/ui';
+import { Button, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Alert, Input, Label, Textarea, Select } from '../components/ui';
 import { useT } from '../i18n';
 import { customerMatchesQuery } from '../components/common/CustomerPicker';
 
@@ -52,6 +54,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     customer_name: '',
     gujarati_name: '',
     customer_number: '',
+    parent_customer_id: '',
+    firm_label: '',
     pan: '',
     gst_number: '',
     mobile: '',
@@ -68,14 +72,27 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
 
   const allCustomers = Object.values(customers);
   const filteredCustomers = allCustomers.filter((c) => customerMatchesQuery(c, searchQuery));
+  const childCustomersByParent = new Map<string, Customer[]>();
+  for (const c of filteredCustomers) {
+    if (c.parent_customer_id && customers[c.parent_customer_id]) {
+      const list = childCustomersByParent.get(c.parent_customer_id) ?? [];
+      list.push(c);
+      childCustomersByParent.set(c.parent_customer_id, list);
+    }
+  }
+  const rootCustomers = filteredCustomers.filter(
+    (c) => !c.parent_customer_id || !customers[c.parent_customer_id]
+  );
 
   const selectedCustomer = selectedCustomerId ? customers[selectedCustomerId] : null;
 
-  const handleOpenCreate = () => {
+  const handleOpenCreate = (parentId = '') => {
     setFormData({
       customer_name: '',
       gujarati_name: '',
       customer_number: suggestNextCustomerNumber(),
+      parent_customer_id: parentId,
+      firm_label: '',
       pan: '',
       gst_number: '',
       mobile: '',
@@ -98,6 +115,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       customer_name: c.customer_name,
       gujarati_name: c.gujarati_name ?? '',
       customer_number: c.customer_number || '',
+      parent_customer_id: c.parent_customer_id || '',
+      firm_label: c.firm_label || '',
       pan: c.pan,
       gst_number: c.gst_number,
       mobile: c.mobile,
@@ -130,6 +149,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       customer_name: formData.customer_name.trim(),
       gujarati_name: formData.gujarati_name.trim() || null,
       customer_number: formData.customer_number.trim().toUpperCase(),
+      parent_customer_id: formData.parent_customer_id.trim() || null,
+      firm_label: formData.firm_label.trim() || null,
       pan: formData.pan.trim().toUpperCase(),
       gst_number: formData.gst_number.trim().toUpperCase(),
       mobile: formData.mobile.trim(),
@@ -171,6 +192,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       customer_name: formData.customer_name.trim(),
       gujarati_name: formData.gujarati_name.trim() || null,
       customer_number: formData.customer_number.trim().toUpperCase(),
+      parent_customer_id: formData.parent_customer_id.trim() || null,
+      firm_label: formData.firm_label.trim() || null,
       pan: formData.pan.trim().toUpperCase(),
       gst_number: formData.gst_number.trim().toUpperCase(),
       mobile: formData.mobile.trim(),
@@ -226,7 +249,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
-            <Button variant="primary" size="md" onClick={handleOpenCreate}>
+            <Button variant="primary" size="md" onClick={() => handleOpenCreate()}>
               <Plus className="w-3.5 h-3.5" />
               <span>{t('customers.add')}</span>
             </Button>
@@ -259,9 +282,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                   </TD>
                 </tr>
               ) : (
-                filteredCustomers.map((cust) => {
+                rootCustomers.map((cust) => {
                   const outstanding = getCustomerOutstanding(cust.id);
+                  const childFirms = childCustomersByParent.get(cust.id) ?? [];
                   return (
+                    <Fragment key={cust.id}>
                     <TR
                       key={cust.id}
                       className="group cursor-pointer"
@@ -274,6 +299,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         <div className="font-semibold group-hover:text-foreground">
                           {cust.customer_name}
                         </div>
+                        {childFirms.length > 0 && (
+                          <div className="text-[10px] font-semibold text-primary mt-0.5">
+                            {childFirms.length} firm{childFirms.length > 1 ? 's' : ''} linked
+                          </div>
+                        )}
                         {cust.gujarati_name?.trim() ? (
                           <div className="text-xs text-foreground/80">
                             {cust.gujarati_name}
@@ -335,6 +365,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                           )}
                           <Button
                             variant="secondary"
+                            size="sm"
+                            onClick={() => handleOpenCreate(cust.id)}
+                            title="Add a firm under this customer"
+                            className="text-[11px] px-2 py-1"
+                          >
+                            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                            Firm
+                          </Button>
+                          <Button
+                            variant="secondary"
                             size="icon"
                             onClick={() => handleOpenEdit(cust)}
                             title={t('customers.editTitle')}
@@ -344,6 +384,51 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         </div>
                       </TD>
                     </TR>
+
+                    {childFirms.map((firm) => (
+                      <TR
+                        key={firm.id}
+                        className="group cursor-pointer bg-muted/30"
+                        onClick={() => {
+                          setSelectedCustomerId(firm.id);
+                          setDetailTab('overview');
+                        }}
+                      >
+                        <TD>
+                          <div className="pl-5 font-semibold">
+                            <span className="text-muted-foreground">↳</span>{' '}
+                            {firm.firm_label ? `${firm.firm_label} — ` : ''}{firm.customer_name}
+                          </div>
+                          <div className="pl-5 text-[10px] text-muted-foreground font-mono">
+                            firm of {cust.customer_name}
+                          </div>
+                        </TD>
+                        <TD className="font-mono text-xs font-bold">{firm.customer_number || '—'}</TD>
+                        <TD className="font-mono text-foreground">{firm.city}, {firm.state}</TD>
+                        <TD className="font-mono text-[11px]">
+                          <div className="text-foreground font-semibold">{firm.gst_number || t('common.unregistered')}</div>
+                          <div className="text-muted-foreground">{firm.pan}</div>
+                        </TD>
+                        <TD className="text-[11px] text-muted-foreground">{firm.mobile}</TD>
+                        <TD className="text-right font-mono font-bold">
+                          {formatINR(getCustomerOutstanding(firm.id))}
+                        </TD>
+                        <TD className="text-center">
+                          <Badge variant={firm.is_active ? 'success' : 'neutral'}>
+                            {firm.is_active ? t('common.active') : t('common.inactive')}
+                          </Badge>
+                        </TD>
+                        <TD className="text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-end gap-1.5">
+                            <Button variant="secondary" size="icon" title={t('customers.editTitle')}
+                              onClick={() => handleOpenEdit(firm)}>
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </Button>
+                          </div>
+                        </TD>
+                      </TR>
+                    ))}
+                    </Fragment>
                   );
                 })
               )}
@@ -523,7 +608,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       >
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="font-mono font-bold text-foreground">{inv.invoice_number}</span>
+                            <span className="font-mono font-bold text-foreground">{invoiceDisplayNumber(inv)}</span>
                             <Badge
                               variant={
                                 inv.status === 'FINALIZED'
@@ -542,9 +627,15 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         </div>
 
                         <div className="text-right">
-                          <div className="font-mono font-bold text-foreground">{formatINR(inv.grand_total)}</div>
+                          <div className="font-mono font-bold text-foreground">{formatINR(invoiceNetPayable(inv))}</div>
+                          {invoiceDiscountAmount(inv) > 0 && (
+                            <div className="text-[10px] text-muted-foreground font-mono">
+                              <span className="line-through">{formatINR(inv.grand_total)}</span>
+                              {' · '}{inv.discount_percent ?? 0}% off
+                            </div>
+                          )}
                           <div className="text-[11px] text-muted-foreground font-mono">
-                            {new Date(inv.invoice_date).toLocaleDateString()}
+                            {formatDateDMY(inv.invoice_date)}
                           </div>
                         </div>
                       </div>
@@ -570,7 +661,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                           </div>
                         </div>
                         <div className="text-right font-mono text-[11px] text-muted-foreground">
-                          {new Date(p.payment_date).toLocaleDateString()}
+                          {formatDateDMY(p.payment_date)}
                         </div>
                       </div>
                     ))}
@@ -605,7 +696,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       customerLedger.map((row, idx) => (
                         <tr key={idx} className="hover:bg-muted">
                           <td className="py-2 px-3 text-muted-foreground">
-                            {new Date(row.date).toLocaleDateString()}
+                            {formatDateDMY(row.date)}
                           </td>
                           <td className="py-2 px-3 font-semibold text-foreground">{row.referenceNumber}</td>
                           <td className="py-2 px-3 font-sans text-muted-foreground">{row.description}</td>
@@ -636,7 +727,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                     <div key={log.id} className="p-2.5 bg-muted border border-border rounded text-xs">
                       <div className="flex justify-between font-mono text-[11px]">
                         <span className="font-semibold text-foreground">{log.action}</span>
-                        <span className="text-muted-foreground">{new Date(log.created_at).toLocaleString()}</span>
+                        <span className="text-muted-foreground">{formatDateTimeDMY(log.created_at)}</span>
                       </div>
                       <div className="text-muted-foreground text-[11px] mt-0.5">{t('dashboard.byUser', { user: log.user_name })}</div>
                     </div>
@@ -694,6 +785,38 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 onChange={(e) => setFormData({ ...formData, customer_name: e.target.value })}
                 className="w-full focus:ring-1 focus:ring-ring focus:outline-none"
                 placeholder={t('customers.fNamePh')}
+              />
+            </div>
+
+            <div className="col-span-2">
+              <Label className="mb-1">Parent customer / firm group</Label>
+              <Select
+                value={formData.parent_customer_id}
+                onChange={(e) => setFormData({ ...formData, parent_customer_id: e.target.value })}
+                className="w-full"
+              >
+                <option value="">Standalone customer (not a firm)</option>
+                {allCustomers
+                  .filter((c) => c.id !== editingCustomerId && !c.parent_customer_id)
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.customer_name} ({c.customer_number})
+                    </option>
+                  ))}
+              </Select>
+              <p className="text-[10px] text-muted-foreground mt-0.5">
+                Leave blank for a normal customer. Pick a parent to add this as one of its firms.
+              </p>
+            </div>
+
+            <div className="col-span-2">
+              <Label className="mb-1">Firm label</Label>
+              <Input
+                type="text"
+                value={formData.firm_label}
+                onChange={(e) => setFormData({ ...formData, firm_label: e.target.value })}
+                className="w-full"
+                placeholder="e.g. Firm A / GST Jari / Silk Unit"
               />
             </div>
 

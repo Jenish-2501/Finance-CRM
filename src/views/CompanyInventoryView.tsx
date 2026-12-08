@@ -9,9 +9,9 @@ import {
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
-import { Button, Card, CardHeader, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Input, Label, Select, Alert } from '../components/ui';
+import { Button, Card, CardHeader, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Input, DateInput, Label, Select, Alert } from '../components/ui';
 import { useT } from '../i18n';
-import { convertQuantity, roundCurrency, toPcsDisplayQty, kolkataCalendarDay, formatBoxPcs } from '../utils/calculations';
+import { convertQuantity, roundCurrency, toPcsDisplayQty, kolkataCalendarDay, formatBoxPcs, formatDateDMY } from '../utils/calculations';
 import { DeliveryChallanPrintView } from '../components/challan/DeliveryChallanPrintView';
 
 export const CompanyInventoryView: React.FC = () => {
@@ -347,7 +347,7 @@ export const CompanyInventoryView: React.FC = () => {
                   return (
                     <TR key={mov.id} className="font-mono text-[11px]">
                       <TD className="text-muted-foreground">
-                        {new Date(mov.movement_date).toLocaleDateString()}
+                        {formatDateDMY(mov.movement_date)}
                       </TD>
 
                       <TD className="font-sans font-semibold">
@@ -418,7 +418,7 @@ export const CompanyInventoryView: React.FC = () => {
                 </div>
 
                 <div className="text-right font-mono text-muted-foreground">
-                  {new Date(sr.receipt_date).toLocaleDateString()}
+                  {formatDateDMY(sr.receipt_date)}
                 </div>
               </div>
             ))}
@@ -450,12 +450,11 @@ export const CompanyInventoryView: React.FC = () => {
 
             <div>
               <Label className="mb-1">{t('companyInventory.receiptDate')}</Label>
-              <Input
-                type="date"
-                required
+              <DateInput
                 value={receiptDate}
-                onChange={(e) => setReceiptDate(e.target.value)}
+                onChange={setReceiptDate}
                 className="w-full font-mono"
+                ariaLabel="Receipt date"
               />
             </div>
 

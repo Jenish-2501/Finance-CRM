@@ -4,6 +4,7 @@ export { ThemeToggle } from './ThemeToggle';
 export { Button } from './Button';
 export { Card, CardHeader, CardTitle, CardBody, CardFooter, PageHeader, KpiCard } from './Card';
 export { Input, Textarea, Select, Label, FieldError, SearchInput } from './Input';
+export { DateInput } from './DateInput';
 export { TableShell, Table, THead, TBody, TR, TH, TD, EmptyState } from './Table';
 export { Alert, Well, Eyebrow } from './Alert';
 export { Tabs, Toolbar } from './Tabs';

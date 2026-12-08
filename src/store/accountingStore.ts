@@ -1,4 +1,4 @@
-﻿import { create } from 'zustand';
+import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
 import { createJSONStorage, StateStorage } from 'zustand/middleware';
@@ -120,6 +120,13 @@ import {
   suggestNextPlainNumber,
   allocateBulkAmount
 } from '../utils/calculations';
+import {
+  invoiceNetPayable,
+  computeDiscountAmount,
+  normalizeDiscountPercent,
+  percentFromAmount,
+  clampDiscountAmount
+} from '../utils/invoiceDiscount';
 import { previewPeriodNetting as computePeriodNetting } from '../utils/periodNetting';
 import type { PeriodNetting } from '../utils/periodNetting';
 
@@ -362,9 +369,15 @@ interface AccountingState {
       movementAllocations?: Array<{ movementId: string; allocatedQuantity: number }>;
     }>;
     otherCharges?: number;
+    /** Whole-bill concession percent (0–100, default 0). Frozen on the invoice. */
+    discountPercent?: number;
+    /** Direct rupee concession — when supplied, the percent is derived from it. */
+    discountAmount?: number;
     notes?: string;
     status?: InvoiceStatus;
     invoiceDate?: string; // backdated billing date (ISO); defaults to now; never the future
+    /** Optional manual number (reuse a gap left by a deleted invoice). */
+    invoiceNumber?: string;
     /** 'CASH_MEMO': zero-GST cash sale on its own CM series — lifecycle like
         any invoice (status per the caller, payment collected from the
         Payments tab in cash). Default 'GST_INVOICE'. */
@@ -387,6 +400,8 @@ interface AccountingState {
       invoiceDate?: string;
       notes?: string;
       otherCharges?: number;
+      discountPercent?: number;
+      discountAmount?: number;
       items?: Array<{
         productId: string;
         unitId: string;
@@ -432,11 +447,40 @@ interface AccountingState {
     periodStart: string;
     periodEnd: string;
     otherCharges?: number;
+    discountPercent?: number;
+    discountAmount?: number;
     notes?: string;
     status?: InvoiceStatus;
     invoiceDate?: string;
     documentType?: InvoiceDocType;
+    invoiceNumber?: string;
   }) => { success: boolean; invoiceId?: string; error?: string };
+
+  /** Create one invoice per customer firm from a single netted challan window. */
+  createInvoicesForFirms: (params: {
+    splits: Array<{
+      customerId: string;
+      items: Array<{
+        productId: string;
+        unitId: string;
+        quantity: number;
+        unitPrice: number;
+        movementAllocations?: Array<{ movementId: string; allocatedQuantity: number }>;
+      }>;
+    }>;
+    billingPeriodStart: string;
+    billingPeriodEnd: string;
+    invoiceDate?: string;
+    status?: InvoiceStatus;
+    otherCharges?: number;
+    discountPercent?: number;
+    discountAmount?: number;
+    /** When set, only this firm's invoice receives the discount. */
+    discountFirmId?: string;
+    notes?: string;
+    documentType?: InvoiceDocType;
+    expectedQuantity?: number;
+  }) => { success: boolean; invoiceIds: string[]; error?: string };
 
   // Payments Actions
   createInvoicePayment: (params: {
@@ -781,7 +825,7 @@ export const useAccountingStore = create<AccountingState>()(
         const invoice = invoices[invoiceId];
         if (!invoice) return { totalPaid: 0, outstanding: 0 };
         const payments = Object.values(invoicePayments).filter((p) => p.invoice_id === invoiceId);
-        return calculateInvoiceOutstanding(invoice.grand_total, invoice.status, payments);
+        return calculateInvoiceOutstanding(invoiceNetPayable(invoice), invoice.status, payments);
       },
 
       getCustomerOutstanding: (customerId: string) => {
@@ -791,7 +835,7 @@ export const useAccountingStore = create<AccountingState>()(
         for (const inv of Object.values(invoices)) {
           if (inv.customer_id === customerId && inv.status === 'FINALIZED') {
             const payments = Object.values(invoicePayments).filter((p) => p.invoice_id === inv.id);
-            const { outstanding } = calculateInvoiceOutstanding(inv.grand_total, inv.status, payments);
+            const { outstanding } = calculateInvoiceOutstanding(invoiceNetPayable(inv), inv.status, payments);
             totalOutstanding = roundCurrency(totalOutstanding + outstanding);
           }
         }
@@ -811,7 +855,7 @@ export const useAccountingStore = create<AccountingState>()(
               referenceId: inv.id,
               referenceNumber: inv.invoice_number,
               description: `Sales Invoice #${inv.invoice_number} finalized`,
-              debit: inv.grand_total,
+              debit: invoiceNetPayable(inv),
               credit: 0
             });
           }
@@ -1051,6 +1095,9 @@ export const useAccountingStore = create<AccountingState>()(
         if (get().isCustomerNumberTaken(customerNumber)) {
           return { success: false, error: `Customer number ${customerNumber} is already in use.` };
         }
+        if (data.parent_customer_id && !get().customers[data.parent_customer_id]) {
+          return { success: false, error: 'Parent customer not found.' };
+        }
         // Advance the floor past the issued number so the next auto-assign continues the sequence.
         const issued = /^\d+$/.test(customerNumber) ? Number(customerNumber) : 0;
         const floor = get().businessSettings.customer_next_number;
@@ -1096,6 +1143,22 @@ export const useAccountingStore = create<AccountingState>()(
             return { success: false, error: `Customer number ${customerNumber} is already in use.` };
           }
           data = { ...data, customer_number: customerNumber };
+        }
+        if (data.parent_customer_id !== undefined) {
+          if (data.parent_customer_id === id) {
+            return { success: false, error: 'A customer cannot be its own parent.' };
+          }
+          if (data.parent_customer_id && !get().customers[data.parent_customer_id]) {
+            return { success: false, error: 'Parent customer not found.' };
+          }
+          // Reject cycles in the firm hierarchy.
+          let cursor: string | null | undefined = data.parent_customer_id;
+          const seen = new Set<string>();
+          while (cursor && !seen.has(cursor)) {
+            if (cursor === id) return { success: false, error: 'Firm hierarchy cannot contain a cycle.' };
+            seen.add(cursor);
+            cursor = get().customers[cursor]?.parent_customer_id;
+          }
         }
         const updatedCust: Customer = {
           ...oldCust,
@@ -1143,7 +1206,7 @@ export const useAccountingStore = create<AccountingState>()(
         const id = `prod-${Date.now()}`;
         const newProd: Product = {
           ...productData,
-          // HSN: the caller's explicit code wins (blank = none); omitted → the
+          // HSN: the caller's explicit code wins (blank = none); omitted ? the
           // business-level default fills in (the product form prefills the
           // same value — still editable per product from the detail panel).
           hsn_code:
@@ -2611,13 +2674,13 @@ export const useAccountingStore = create<AccountingState>()(
         return { success: true };
       },
 
-      createInvoice: ({ customerId, billingPeriodStart, billingPeriodEnd, items, otherCharges = 0, notes = '', status = 'DRAFT', invoiceDate, documentType = 'GST_INVOICE' }) => {
+      createInvoice: ({ customerId, billingPeriodStart, billingPeriodEnd, items, otherCharges = 0, discountPercent = 0, discountAmount, notes = '', status = 'DRAFT', invoiceDate, documentType = 'GST_INVOICE', invoiceNumber }) => {
         const { customers, products, uoms, businessSettings } = get();
         const customer = customers[customerId];
         if (!customer) return { success: false, error: 'Customer not found.' };
         if (!items || items.length === 0) return { success: false, error: 'Invoice must contain at least one line item.' };
         // Last line of defence on the money path: a zero/blank price must never
-        // silently bill ₹0 (the UI guards BOX/KG price gaps; the store enforces
+        // silently bill ?0 (the UI guards BOX/KG price gaps; the store enforces
         // it for every caller).
         for (const item of items) {
           if (!(item.quantity > 0) || !Number.isFinite(item.quantity)) {
@@ -2650,23 +2713,39 @@ export const useAccountingStore = create<AccountingState>()(
         // invoice_series) and number 'CM-<n>' — a cash sale never burns a
         // GST tax invoice number, so the GST series stays gapless.
         const series = isCash ? get().ensureCashMemoSeries(fy) : get().ensureSeries(fy);
-        // Consume the next free number in this FY (skip legacy/edited collisions).
-        let seq = series.next_number;
-        let guard = 0;
-        let seqLabel = isCash ? `CM-${seq}` : String(seq);
-        while (
-          Object.values(get().invoices).some((i) => i.fy === fy && i.invoice_number === seqLabel) &&
-          guard < 500
-        ) {
-          seq += 1;
-          seqLabel = isCash ? `CM-${seq}` : String(seq);
-          guard += 1;
+        // Manual number: reuse a gap left by a deleted invoice. Still guarded
+        // by the UNIQUE(fy, invoice_number) identity — no duplicates in an FY.
+        const requested = invoiceNumber?.trim();
+        let effectiveNumber: string;
+        let updatedSeries: InvoiceSeries;
+        if (requested) {
+          if (Object.values(get().invoices).some((i) => i.fy === fy && i.invoice_number === requested)) {
+            return { success: false, error: `Invoice number ${requested} already exists in FY ${fy}.` };
+          }
+          effectiveNumber = requested;
+          const parsed = Number(isCash ? requested.replace(/^CM-/i, '') : requested);
+          updatedSeries =
+            Number.isInteger(parsed) && parsed >= series.next_number
+              ? { ...series, next_number: parsed + 1 }
+              : series;
+        } else {
+          // Consume the next free number in this FY (skip legacy/edited collisions).
+          let seq = series.next_number;
+          let guard = 0;
+          effectiveNumber = isCash ? `CM-${seq}` : String(seq);
+          while (
+            Object.values(get().invoices).some((i) => i.fy === fy && i.invoice_number === effectiveNumber) &&
+            guard < 500
+          ) {
+            seq += 1;
+            effectiveNumber = isCash ? `CM-${seq}` : String(seq);
+            guard += 1;
+          }
+          if (guard >= 500) {
+            return { success: false, error: `No free number left near ${series.next_number} in FY ${fy}.` };
+          }
+          updatedSeries = { ...series, next_number: seq + 1 };
         }
-        if (guard >= 500) {
-          return { success: false, error: `No free number left near ${series.next_number} in FY ${fy}.` };
-        }
-        const invoiceNumber = seqLabel;
-        const updatedSeries: InvoiceSeries = { ...series, next_number: seq + 1 };
 
         const invoiceId = `inv-${Date.now()}`;
 
@@ -2741,11 +2820,19 @@ export const useAccountingStore = create<AccountingState>()(
         });
 
         const totals = calculateInvoiceTotals(calculatedItemsForTotals, otherCharges);
+        // Amount-first entry wins: the percent is derived from the exact rupees
+        // the user typed (and both stay clamped to the original bill).
+        const frozenDiscountAmount = discountAmount === undefined
+          ? computeDiscountAmount(totals.grandTotal, discountPercent)
+          : clampDiscountAmount(totals.grandTotal, discountAmount);
+        const frozenDiscountPercent = discountAmount === undefined
+          ? normalizeDiscountPercent(discountPercent)
+          : percentFromAmount(totals.grandTotal, frozenDiscountAmount);
 
         // PERSIST IMMUTABLE SNAPSHOTS
         const newInvoice: Invoice = {
           id: invoiceId,
-          invoice_number: invoiceNumber,
+          invoice_number: effectiveNumber,
           customer_id: customerId,
           invoice_date: invDate,
           fy,
@@ -2761,8 +2848,11 @@ export const useAccountingStore = create<AccountingState>()(
           igst: totals.igst,
           other_charges: totals.otherCharges,
           grand_total: totals.grandTotal,
+          discount_percent: frozenDiscountPercent,
+          discount_amount: frozenDiscountAmount,
           customer_snapshot: {
             customer_name: customer.customer_name,
+            customer_number: customer.customer_number,
             gujarati_name: customer.gujarati_name?.trim() || null,
             pan: customer.pan,
             gst_number: customer.gst_number,
@@ -2822,10 +2912,12 @@ export const useAccountingStore = create<AccountingState>()(
           'INVOICE',
           invoiceId,
           {
-            invoiceNumber,
+            invoiceNumber: effectiveNumber,
             fy,
             customerName: customer.customer_name,
             grandTotal: totals.grandTotal,
+            discountPercent: frozenDiscountPercent,
+            discountAmount: frozenDiscountAmount,
             status
           }
         );
@@ -2836,7 +2928,7 @@ export const useAccountingStore = create<AccountingState>()(
       // Challan-based period billing: net the window's deliveries and returns
       // per product, then bill the net. Allocations attach BOTH kinds of
       // movement so the invoice's ledger document is reproducible forever.
-      createInvoiceFromPeriod: ({ customerId, periodStart, periodEnd, otherCharges = 0, notes = '', status = 'DRAFT', invoiceDate, documentType }) => {
+      createInvoiceFromPeriod: ({ customerId, periodStart, periodEnd, otherCharges = 0, discountPercent = 0, discountAmount, notes = '', status = 'DRAFT', invoiceDate, documentType, invoiceNumber }) => {
         const { products } = get();
         const customer = get().customers[customerId];
         if (!customer) return { success: false, error: 'Customer not found.' };
@@ -2894,14 +2986,72 @@ export const useAccountingStore = create<AccountingState>()(
             billingPeriodEnd: periodEnd,
             items: pricedItems,
             otherCharges,
+            discountPercent,
+            discountAmount,
+            notes,
+            status,
+            invoiceDate,
+            documentType,
+            invoiceNumber
+          });
+        } catch (err) {
+          return { success: false, error: err instanceof Error ? err.message : 'Invoice generation failed.' };
+        }
+      },
+
+      createInvoicesForFirms: ({
+        splits, billingPeriodStart, billingPeriodEnd, invoiceDate, status = 'DRAFT',
+        otherCharges = 0, discountPercent = 0, discountAmount, discountFirmId, notes = '', documentType = 'GST_INVOICE', expectedQuantity
+      }) => {
+        if (!splits || splits.length === 0) {
+          return { success: false, invoiceIds: [], error: 'Choose at least one firm.' };
+        }
+        for (const split of splits) {
+          if (!get().customers[split.customerId]) {
+            return { success: false, invoiceIds: [], error: 'One of the selected firms no longer exists.' };
+          }
+          if (!split.items || split.items.length === 0 ||
+              split.items.some((i) => !(i.quantity > 0) || !(i.unitPrice > 0))) {
+            return { success: false, invoiceIds: [], error: 'Every firm needs a valid quantity and price.' };
+          }
+        }
+        if (expectedQuantity !== undefined) {
+          const total = roundCurrency(splits.reduce(
+            (sum, s) => sum + s.items.reduce((n, i) => n + i.quantity, 0), 0
+          ));
+          if (Math.abs(total - expectedQuantity) > 0.01) {
+            return {
+              success: false,
+              invoiceIds: [],
+              error: `Firm split total ${total} does not match the billable quantity ${expectedQuantity}.`
+            };
+          }
+        }
+
+        const invoiceIds: string[] = [];
+        for (const split of splits) {
+          // A whole-bill concession belongs to ONE invoice (normally the
+          // parent). Never duplicate the rupee discount across split firms.
+          const getsDiscount = !discountFirmId || split.customerId === discountFirmId;
+          const result = get().createInvoice({
+            customerId: split.customerId,
+            billingPeriodStart,
+            billingPeriodEnd,
+            items: split.items,
+            otherCharges,
+            discountPercent: getsDiscount ? discountPercent : 0,
+            discountAmount: getsDiscount ? discountAmount : 0,
             notes,
             status,
             invoiceDate,
             documentType
           });
-        } catch (err) {
-          return { success: false, error: err instanceof Error ? err.message : 'Invoice generation failed.' };
+          if (!result.success || !result.invoiceId) {
+            return { success: false, invoiceIds, error: result.error || 'Could not create a firm invoice.' };
+          }
+          invoiceIds.push(result.invoiceId);
         }
+        return { success: true, invoiceIds };
       },
 
       finalizeInvoice: (invoiceId: string) => {
@@ -3011,7 +3161,7 @@ export const useAccountingStore = create<AccountingState>()(
           if (patch.items) {
             return {
               success: false,
-              error: 'Only notes and other charges can be changed on a finalized invoice.'
+              error: 'Only notes, other charges and discount can be changed on a finalized invoice.'
             };
           }
         }
@@ -3048,7 +3198,6 @@ export const useAccountingStore = create<AccountingState>()(
         if (!Number.isFinite(nextOther) || nextOther < 0) {
           return { success: false, error: 'Other charges must be a valid non-negative amount.' };
         }
-
         const isCash = (invoice.document_type ?? 'GST_INVOICE') === 'CASH_MEMO';
         const gstRate = isCash ? 0 : state.businessSettings.default_gst_rate;
         const customerStateCode = getCustomerStateCode(nextCustomer);
@@ -3146,6 +3295,16 @@ export const useAccountingStore = create<AccountingState>()(
         }
 
         const totals = calculateInvoiceTotals(nextItems, nextOther);
+        const nextDiscountAmount = patch.discountAmount === undefined
+          ? (patch.discountPercent === undefined
+              ? computeDiscountAmount(totals.grandTotal, invoice.discount_percent ?? 0)
+              : computeDiscountAmount(totals.grandTotal, patch.discountPercent))
+          : clampDiscountAmount(totals.grandTotal, patch.discountAmount);
+        const nextDiscountPercent = patch.discountAmount === undefined
+          ? (patch.discountPercent === undefined
+              ? normalizeDiscountPercent(invoice.discount_percent ?? 0)
+              : normalizeDiscountPercent(patch.discountPercent))
+          : percentFromAmount(totals.grandTotal, nextDiscountAmount);
         const updated: Invoice = {
           ...invoice,
           customer_id: nextCustomerId,
@@ -3158,6 +3317,8 @@ export const useAccountingStore = create<AccountingState>()(
           igst: totals.igst,
           other_charges: totals.otherCharges,
           grand_total: totals.grandTotal,
+          discount_percent: nextDiscountPercent,
+          discount_amount: nextDiscountAmount,
           notes: patch.notes === undefined ? invoice.notes : patch.notes,
           customer_snapshot: customerChanged
             ? {
@@ -3207,6 +3368,8 @@ export const useAccountingStore = create<AccountingState>()(
             customerId: nextCustomerId,
             invoiceDate: nextDate,
             grandTotal: updated.grand_total,
+            discountPercent: nextDiscountPercent,
+            discountAmount: nextDiscountAmount,
             status: updated.status,
             lineCount: nextItems.length
           },
@@ -3214,6 +3377,8 @@ export const useAccountingStore = create<AccountingState>()(
             customerId: invoice.customer_id,
             invoiceDate: invoice.invoice_date,
             grandTotal: invoice.grand_total,
+            discountPercent: invoice.discount_percent ?? 0,
+            discountAmount: invoice.discount_amount ?? 0,
             otherCharges: invoice.other_charges,
             notes: invoice.notes
           }
@@ -3663,7 +3828,8 @@ export const useAccountingStore = create<AccountingState>()(
           invoicePayments: Object.values(SEED_INVOICE_PAYMENTS) as unknown as Record<string, unknown>[],
           auditLogs: [...SEED_AUDIT_LOGS] as unknown as Record<string, unknown>[]
         });
-      }
+      },
+
     }),
     {
       name: 'acculedger_accounting_store_v1',

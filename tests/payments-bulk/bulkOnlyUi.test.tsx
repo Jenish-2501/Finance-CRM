@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { PaymentsView } from '../../src/views/PaymentsView';
+import { kolkataCalendarDay } from '../../src/utils/calculations';
 
 // Bulk collection is the ONLY payment-recording path now: the old single-
 // invoice Record Payment modal is gone, and the Invoices → Collect shortcut
@@ -50,7 +51,8 @@ beforeAll(async () => {
   ).toBe(true);
   await tick();
   const inv = st.createInvoiceFromPeriod({
-    customerId: custId, periodStart: now().slice(0, 10), periodEnd: now().slice(0, 10),
+    // Periods are Kolkata calendar days in the netting engine (same as BillingView).
+    customerId: custId, periodStart: kolkataCalendarDay(now()), periodEnd: kolkataCalendarDay(now()),
     status: 'FINALIZED', invoiceDate: now()
   });
   expect(inv.success).toBe(true);
@@ -106,7 +108,7 @@ describe('bulk-only payment recording UI', () => {
     ).toBe(true);
     await tick();
     const inv2 = st.createInvoiceFromPeriod({
-      customerId: custId, periodStart: now().slice(0, 10), periodEnd: now().slice(0, 10),
+      customerId: custId, periodStart: kolkataCalendarDay(now()), periodEnd: kolkataCalendarDay(now()),
       status: 'FINALIZED', invoiceDate: now()
     });
     expect(inv2.success).toBe(true);

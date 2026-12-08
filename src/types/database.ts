@@ -64,6 +64,10 @@ export interface Customer {
   id: string;
   customer_name: string;
   customer_number: string; // searchable short code, unique (e.g. C-1001)
+  /** Optional parent customer — when set, this record is one "firm" of that group. */
+  parent_customer_id?: string | null;
+  /** Short label for the firm (e.g. "Firm A"). */
+  firm_label?: string | null;
   gujarati_name?: string | null; // optional Gujarati nickname, printed under the legal name on invoices/challans/ledgers
   pan: string;
   gst_number: string;
@@ -230,6 +234,8 @@ export type InvoiceStatus = 'DRAFT' | 'FINALIZED' | 'CANCELLED';
 
 export interface InvoiceCustomerSnapshot {
   customer_name: string;
+  /** Frozen customer number/code (M/3-style prefix on the attached invoice). */
+  customer_number?: string;
   /** Frozen Gujarati nickname, printed under the legal name on invoices. */
   gujarati_name?: string | null;
   pan: string;
@@ -298,6 +304,10 @@ export interface Invoice {
   igst: number;
   other_charges: number;
   grand_total: number;
+  /** Invoice-level concession as a percentage of grand_total (0 = none). */
+  discount_percent?: number;
+  /** Concession amount = grand_total × discount_percent / 100. */
+  discount_amount?: number;
   customer_snapshot: InvoiceCustomerSnapshot;
   business_snapshot: InvoiceBusinessSnapshot;
   bank_snapshot: InvoiceBankSnapshot;

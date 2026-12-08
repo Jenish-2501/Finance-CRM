@@ -45,7 +45,7 @@ const ITEM_COUNT = 10;
 const TAXABLE = LINE_TAXABLE * ITEM_COUNT;
 const TAX = LINE_GST * ITEM_COUNT;
 const GRAND = TAXABLE + TAX * 2; // 11,22,000 — a 16-character money run
-const money = (n: number) => formatINR(n).replace(/₹/g, 'Rs. ');
+const money = (n: number) => formatINR(n, false);
 
 const PRODUCT_NAMES = [
   'Steel Rod 20mm',
@@ -168,11 +168,11 @@ describe('invoice print — larger type without losing the ledger frame', () => 
     expect(product).toHaveLength(1);
     expect(product[0].size).toBe(INVOICE_FONT.item);
 
-    const total = textRuns(stream, 'Grand Total:');
+    const total = textRuns(stream, 'Net Amount');
     expect(total).toHaveLength(1);
     expect(total[0].size).toBe(INVOICE_FONT.totals);
 
-    const customer = textRuns(stream, 'Shree Traders');
+    const customer = textRuns(stream, 'Party Name: Shree Traders');
     expect(customer).toHaveLength(1);
     expect(customer[0].size).toBe(INVOICE_FONT.billTo);
 
@@ -182,17 +182,35 @@ describe('invoice print — larger type without losing the ledger frame', () => 
   });
 
   it('keeps money figures on one line (no wrapped amounts)', () => {
-    // 16 characters ("Rs. 11,22,000.00") — the widest realistic money run.
+    // 16 characters ("11,22,000.00") — the widest realistic money run.
     // With no payments, grand total and outstanding carry the same figure.
     const grand = textRuns(stream, money(GRAND));
     expect(grand.length).toBeGreaterThanOrEqual(1);
     for (const run of grand) expect(run.size).toBe(INVOICE_FONT.totals);
-    // Per-line taxable and line total stay whole in the item grid too.
-    expect(textRuns(stream, money(LINE_TAXABLE))).toHaveLength(ITEM_COUNT);
+    // The attached six-column grid carries the line total in the Amount cell.
     expect(textRuns(stream, money(LINE_TOTAL))).toHaveLength(ITEM_COUNT);
+    expect(stream).toContain('Qty (Kg.)');
   });
 
   it('fits a 10-line invoice on a single A4 page', () => {
     expect(doc.getNumberOfPages()).toBe(1);
+  });
+
+  it('prints the attached stationery layout with the frozen customer number and Date', () => {
+    const numbered = {
+      ...invoice,
+      customer_snapshot: { ...invoice.customer_snapshot, customer_number: 'M/3' }
+    };
+    const text = raw(buildInvoicePdf({ invoice: numbered, items, payments: [], allocations: [] }));
+    expect(text).toContain('SHRII GANESHAY NAMAH');
+    expect(text).toContain('Mfg. of : All Type Of Embroidery Fancy Kasab Jari And Polyester');
+    expect(text).toContain('Party Name: Shree Traders');
+    expect(text).not.toContain('A/C No:');
+    expect(text).toContain('Date:');
+    expect(text).toContain('Qty (Kg.)');
+    expect(text).toContain('Terms & Conditions:');
+    expect(text).toContain('AUTHORIZED SIGNATORY');
+    // No weight mapping on these PCS lines: real quantity + unit, not a fake KG.
+    expect(text).toContain('120 PCS');
   });
 });
