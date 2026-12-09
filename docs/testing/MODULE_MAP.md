@@ -216,12 +216,12 @@ computed in 3 places) dies with the sales/outstanding duplicates; `buildMovement
 pdfDocuments.ts but is currently unused. No P&L / balance-sheet / cash-flow / aging / trial-balance (gap G1).
 Party Payments tab: `src/utils/partyPayments.ts` (`buildPartyPaymentRows`) is the SINGLE source for the
 screen table and the one-PDF party payment report — FINALIZED bills only, inactive customers excluded,
-zero-bill parties kept with 0s, sorted by name A→Z. Optional From/To date range (inclusive both ends,
-`inRange` compares ISO day strings; empty = all time):
-- ALL-TIME: ACTIVE payments clamped per bill (`Math.min(paid, grand_total)` so an overpaid bill can't
-  cancel another bill's balance); balance = true outstanding.
-- RANGED: bills count by `invoice_date` in range, collections by `payment_date` in range (a payment on an
-  older bill still counts as collected); balance = period billed − collected, may be negative.
+ONLY parties with money still to collect are listed, sorted by name A→Z. From/To uses a dd-mm-yyyy
+field with a calendar picker and defaults to the current month. The figures are CUMULATIVE as of the
+To date (all-time when no To): bills by `invoice_date` up to that date, ACTIVE payments by
+`payment_date` up to that date, clamped per bill so an overpaid bill cannot cancel another's balance;
+`Total Billed` is every bill up to that date, `Total Collected` every receipt, `Balance` the amount
+still owed. The From date is informational and does not change these cumulative totals.
 PDF (`buildPartyPaymentReportPdf` in pdfDocuments.ts) = every active party in ONE A4 sheet: #, Party Name,
 Mobile, Bills, Total Billed, Total Paid, Balance + TOTAL foot row + `Period:` meta line when ranged;
 filename `Party-Payment-Report-<from>-to-<to>.pdf` ranged, `Party-Payment-Report-YYYY-MM-DD.pdf` all-time.
@@ -234,7 +234,10 @@ trailing Cgst/Sgst/Igst cross-check columns); B2C (blank GSTIN) = rate-wise summ
 (Table 7); plus an HSN-wise summary (Table 12) = HSN × rate × UQC with quantity, taxable value and tax,
 covering B2B and B2C invoices alike. `buildGstr1Csv` emits every field quoted, CRLF-joined,
 `GSTR1-Entry-<from>-to-<to>.csv` (`-All-Time` when empty), the HSN column inside the B2B block and the
-Table-12 block after B2C; GST KPI cards + tax-liability note come from the same model's invoice-level totals.
+Table-12 block after B2C; a separate informational DISCOUNT DETAILS block (invoice, party, original
+taxable, discount %/amount, taxable after, GST after) is appended for the CA when pre-GST concessions
+exist — it is not a portal table. GST KPI cards + tax-liability note come from the same model's
+invoice-level totals; flagged rows and the CSV are scaled by the invoice's discount factor.
 In-app detail tables (ReportsView GST tab, below the KPIs): the SAME model renders as three TableShells —
 B2B Table-4 grid (all CSV columns incl. HSN and static 'N'/'Regular' portal values, totals row, `gstNoRows`
 empty state), B2C Table-7 summary (POS/Rate/Taxable/Cess/Cgst/Sgst/Igst + totals) and the HSN Table-12
@@ -365,6 +368,11 @@ Auto-numbering (v8): plain global sequence from 1, no prefix, no FY link — `su
 (plain-integers-only scan, floor, skip-taken) + `business_settings.customer_next_number` floor
 (Settings-editable, backend-validated); create form auto-fills (editable override fast-forwards);
 failures burn nothing. Tests in `tests/customer-numbers/`.
+Soft disable: the owner can disable a customer from the master list after entering the owner passcode
+(counter passcode refused). Disabled customers disappear from the list and from every picker/billing
+flow (CustomerPicker/BillingView/CustomerInventoryView/CustomerPricingView) but stay selectable while
+they still have unbilled challans (`src/utils/customerStatus.ts`), and stay in Party Payments while
+money is owed. A "Disabled Customers" toggle next to Add Customer lists them with an Enable button.
 Firm groups (v25): a customer can have `parent_customer_id` + `firm_label` — firms are child customer
 records with their own GSTIN/number; cycle/self-parent rejected. CustomersView groups them under the
 parent with `+ Firm`. Billing can split one netted challan window into one invoice per firm by share
@@ -520,20 +528,36 @@ company CUSTOMER_DISPATCH/CUSTOMER_RETURN rows and the header, restoring stock; 
 release).
 Audit actions `INVOICE_UPDATED/DELETED`, `INVOICE_CANCELLED` (lists the reversed payment ids),
 `CHALLAN_UPDATED/DELETED`.
-Whole-bill discount (v26): `Invoice.discount_percent` + `discount_amount` are frozen on create
+Whole-bill discount (v26/v27): `Invoice.discount_percent` + `discount_amount` are frozen on create
 (`createInvoice`, `createInvoiceFromPeriod`, `createInvoicesForFirms` all accept `discountPercent` or a
 direct `discountAmount`; amount-first entry wins and derives the percent) and recomputed on
-`updateInvoice`. Both entry fields stay in sync in BillingView/InvoiceEditModal via
-`resolveDiscountInput`. `grand_total` stays the ORIGINAL bill; `src/utils/invoiceDiscount.ts`
-(`invoiceNetPayable`, `invoiceDiscountAmount`) is the single source for net payable. Every money path
-converts to net payable before comparing with receipts: `getInvoiceOutstanding`, `getCustomerOutstanding`,
-`getCustomerLedger` debit, `partyPayments`, `invoiceLedger` previous-outstanding, Dashboard, PDFs and
-the payment screens — so selecting a customer in Payments shows only the discounted amount to collect.
-Old rows (no fields) behave as 0%. Tests in `tests/invoice-discount/`.
-Invoice display number: `src/utils/invoiceNumber.ts` renders `<dynamic>-<customer GSTIN>-<FY short>` for
-UI, PDFs, filenames and GSTR-1; the stored `invoice_number` stays the plain dynamic number so all
-numbering/uniqueness/gap logic is untouched (tests in `tests/invoice-number/`).
+`updateInvoice`. From v27 the concession is on the PRE-GST taxable amount and GST is recalculated on the
+reduced value; `grand_total` is the final discounted total and `original_grand_total` carries the
+pre-discount total for the printed comparison. Legacy rows carry `discount_basis='GRAND'` and keep the
+v26 behaviour. `src/utils/invoiceDiscount.ts` (`applyInvoiceDiscount`, `invoiceRawPayable`,
+`invoiceNetPayable`, `invoiceRoundOff`) is the single source for net payable — the payable is rounded to
+whole rupees and the signed round-off (`+` = pay more, `-` = pay less) is printed on the invoice/ledger
+and shown live in BillingView. Every money path converts to net payable before comparing with receipts:
+`getInvoiceOutstanding`, `getCustomerOutstanding`, `getCustomerLedger` debit, `partyPayments`,
+`invoiceLedger` previous-outstanding, Dashboard, PDFs and the payment screens — so selecting a customer
+in Payments shows only the discounted amount to collect. Tests in `tests/invoice-discount/`.
+Invoice display number: `src/utils/invoiceNumber.ts` renders `<dynamic>-gst-<FY short>` (the middle
+segment is the STATIC word `gst` — no GSTIN is printed) for UI, PDFs, filenames and GSTR-1; the stored
+`invoice_number` stays the plain dynamic number so all numbering/uniqueness/gap logic is untouched
+(tests in `tests/invoice-number/`).
 Dependencies: M01, M13, M14, M15.
+
+### Vendors & purchases (v28)
+Vendors are a separate master (`vendors`, V-xxxx numbers), hidden/disabled with the owner passcode just
+like customers. `vendor_product_prices` holds one current purchase price per vendor/product/unit, with
+`vendor_price_history` for every change. A purchase challan is a stock receipt with `source='VENDOR'`,
+`vendor_id`, `challan_number` and `challan_date`; the Add Stock form lets admin choose manual vs vendor
+mode, and in vendor mode rate/amount are read-only from the vendor price (no price entry at stock add).
+`createVendorStockReceipt` refuses lines without a vendor price and fills `unit_cost`/`total_cost` from
+it. `vendor_payments` are flat ACTIVE receipts; `getVendorOutstanding`/`getVendorLedger` track what is
+owed, oldest bills treated as settled first. Reports: Vendor Report (cumulative as of To date) and
+Net Income / Margin — cash = customer collections − vendor payments; accrual = net sales − COGS using
+`invoice_items.cost_price_snapshot` (weighted-average cost frozen at billing). Tests in `tests/vendors/`.
 
 ### M19 ui-flows
 Files: `src/App.tsx`, all 14 views (incl. `src/views/DiscountsView.tsx`), print views,

@@ -6,6 +6,12 @@ export const stockReceipts = sqliteTable('stock_receipts', {
   receiptDate: text('receipt_date').notNull(),
   supplierName: text('supplier_name').notNull(),
   referenceNumber: text('reference_number').notNull(),
+  // v28: vendor purchase challans are stock receipts with a vendor and their
+  // own challan number/date. Manual receipts keep source='MANUAL'.
+  vendorId: text('vendor_id'),
+  challanNumber: text('challan_number'),
+  challanDate: text('challan_date'),
+  source: text('source').notNull().default('MANUAL'),
   notes: text('notes').notNull(),
   status: text('status').notNull(),
   createdAt: text('created_at').notNull(),

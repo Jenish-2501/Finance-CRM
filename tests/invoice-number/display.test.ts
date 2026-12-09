@@ -22,14 +22,14 @@ const invoice = (overrides: Partial<Invoice> = {}): Invoice => ({
 });
 
 describe('invoiceDisplayNumber', () => {
-  it('appends customer GSTIN and short FY to the plain dynamic number', () => {
-    expect(invoiceDisplayNumber(invoice())).toBe('1-24aaacaagpc3952h-25/26');
+  it('appends the static gst segment and short FY to the plain dynamic number', () => {
+    expect(invoiceDisplayNumber(invoice())).toBe('1-gst-25/26');
   });
 
-  it('keeps cash memo numbers and skips missing GSTIN', () => {
-    expect(invoiceDisplayNumber(invoice({ invoice_number: 'CM-2' }))).toBe('CM-2-24aaacaagpc3952h-25/26');
+  it('uses the literal gst segment for cash memos too, regardless of GSTIN', () => {
+    expect(invoiceDisplayNumber(invoice({ invoice_number: 'CM-2' }))).toBe('CM-2-gst-25/26');
     expect(invoiceDisplayNumber(invoice({
       customer_snapshot: { ...invoice().customer_snapshot, gst_number: '' }
-    }))).toBe('1-25/26');
+    }))).toBe('1-gst-25/26');
   });
 });

@@ -11,7 +11,7 @@ import {
 import { formatINR, formatBoxPcsQty, numberToWordsINR, roundCurrency, BoxPcsDisplay, boxPcsQuantityLines, formatDateDMY } from './calculations';
 import { InvoiceLedgerModel, ledgerWeightCell } from './invoiceLedger';
 import { invoiceDisplayNumber } from './invoiceNumber';
-import { invoiceDiscountAmount, invoiceNetPayable } from './invoiceDiscount';
+import { invoiceDiscountAmount, invoiceNetPayable, invoiceRoundOff, invoiceOriginalAmount } from './invoiceDiscount';
 
 // ---------------------------------------------------------------------------
 // Ledger Counter PDF theme (mirrors DESIGN.md: ink-on-paper, mono figures)
@@ -674,15 +674,19 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
   }
   const discountAmt = invoiceDiscountAmount(invoice);
   const netPayable = invoiceNetPayable(invoice);
+  const roundOff = invoiceRoundOff(invoice);
   const discountPct = invoice.discount_percent ?? 0;
   const totalsBody: string[][] = [];
   if (isCash) {
     totalsBody.push(['Subtotal:', num(invoice.subtotal)]);
     if (discountAmt > 0) {
-      totalsBody.push(['Original Amount:', num(invoice.grand_total)]);
-      totalsBody.push([`Discount (${discountPct}%):`, `- ${num(discountAmt)}`]);
-      totalsBody.push(['Net Payable:', num(netPayable)]);
+      totalsBody.push(['Original Amount:', num(invoiceOriginalAmount(invoice))]);
+      totalsBody.push([`Discount (${discountPct}% pre-GST):`, `- ${num(discountAmt)}`]);
     }
+    if (roundOff.direction) {
+      totalsBody.push([`Round Off (${roundOff.direction}):`, `${roundOff.direction} ${num(roundOff.adjustment)}`]);
+    }
+    totalsBody.push(['Net Payable:', num(netPayable)]);
     totalsBody.push(['Outstanding Balance:', num(Math.max(0, netPayable - activePaid))]);
   } else {
     if (invoice.cgst > 0) totalsBody.push([`CGST (${halfRate}%)`, num(invoice.cgst)]);
@@ -690,10 +694,16 @@ export function buildInvoicePdf(input: InvoicePdfInput): jsPDF {
     if (invoice.igst > 0) totalsBody.push([`IGST (${totalRate}%, Inter-state)`, num(invoice.igst)]);
     if (invoice.other_charges > 0) totalsBody.push(['Other / Freight Charges', num(invoice.other_charges)]);
     if (discountAmt > 0) {
-      totalsBody.push(['Original Amount:', num(invoice.grand_total)]);
-      totalsBody.push([`Discount (${discountPct}%):`, `- ${num(discountAmt)}`]);
+      totalsBody.push(['Original Amount:', num(invoiceOriginalAmount(invoice))]);
+      totalsBody.push([`Discount (${discountPct}% pre-GST):`, `- ${num(discountAmt)}`]);
     }
-    totalsBody.push([discountAmt > 0 ? 'Net Payable' : 'Net Amount', num(netPayable)]);
+    if (roundOff.direction) {
+      totalsBody.push([`Round Off (${roundOff.direction}):`, `${roundOff.direction} ${num(roundOff.adjustment)}`]);
+    }
+    totalsBody.push([
+      discountAmt > 0 || roundOff.direction ? 'Net Payable' : 'Net Amount',
+      num(netPayable)
+    ]);
   }
   autoTable(doc, {
     startY: y,

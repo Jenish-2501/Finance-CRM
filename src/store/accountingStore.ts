@@ -71,6 +71,11 @@ import {
   ProductPrice,
   CustomerProductPrice,
   CustomerPriceHistory,
+  Vendor,
+  VendorProductPrice,
+  VendorPriceHistory,
+  VendorPayment,
+  VendorChallanSeries,
   StockReceipt,
   StockReceiptItem,
   InventoryMovement,
@@ -125,7 +130,8 @@ import {
   computeDiscountAmount,
   normalizeDiscountPercent,
   percentFromAmount,
-  clampDiscountAmount
+  clampDiscountAmount,
+  applyInvoiceDiscount
 } from '../utils/invoiceDiscount';
 import { previewPeriodNetting as computePeriodNetting } from '../utils/periodNetting';
 import type { PeriodNetting } from '../utils/periodNetting';
@@ -175,6 +181,11 @@ interface AccountingState {
   businessSettings: BusinessSettings;
   uoms: Record<string, UnitOfMeasure>;
   customers: Record<string, Customer>;
+  vendors: Record<string, Vendor>;
+  vendorPrices: Record<string, VendorProductPrice>;
+  vendorPriceHistory: Record<string, VendorPriceHistory>;
+  vendorPayments: Record<string, VendorPayment>;
+  vendorChallanSeries: Record<string, VendorChallanSeries>;
   products: Record<string, Product>;
   productUnits: Record<string, ProductUnit>;
   productPrices: Record<string, ProductPrice>;
@@ -228,6 +239,37 @@ interface AccountingState {
   isCustomerNumberTaken: (customerNumber: string, excludeId?: string) => boolean;
   suggestNextCustomerNumber: () => string;
   deleteCustomer: (id: string) => { success: boolean; message?: string };
+
+  // Vendors & purchases
+  createVendor: (data: Omit<Vendor, 'id' | 'created_at' | 'updated_at'>) => { success: boolean; vendor?: Vendor; error?: string };
+  updateVendor: (id: string, data: Partial<Vendor>) => { success: boolean; error?: string };
+  isVendorNumberTaken: (vendorNumber: string, excludeId?: string) => boolean;
+  suggestNextVendorNumber: () => string;
+  setVendorProductPrice: (data: { vendorId: string; productId: string; unitId: string; price: number }) => { success: boolean; error?: string };
+  clearVendorProductPrice: (vendorId: string, productId: string, unitId: string) => { success: boolean; error?: string };
+  getVendorProductPrice: (vendorId: string, productId: string, unitId: string) => number | null;
+  ensureVendorChallanSeries: (vendorId: string) => VendorChallanSeries;
+  createVendorStockReceipt: (data: {
+    vendorId: string;
+    receiptDate: string;
+    lines: Array<{ productId: string; unitId: string; quantity: number }>;
+    notes?: string;
+    challanNumber?: string;
+  }) => { success: boolean; receiptId?: string; error?: string };
+  recordVendorPayment: (data: {
+    vendorId: string;
+    amount: number;
+    paymentDate: string;
+    paymentMethod: string;
+    referenceNumber?: string;
+    notes?: string;
+  }) => { success: boolean; paymentId?: string; error?: string };
+  cancelVendorPayment: (paymentId: string, reason: string) => { success: boolean; error?: string };
+  getVendorOutstanding: (vendorId: string) => number;
+  getVendorLedger: (vendorId: string) => Array<{
+    id: string; date: string; type: 'PURCHASE' | 'PAYMENT'; reference: string; debit: number; credit: number;
+  }>;
+  getWeightedAverageCost: (productId: string, unitId: string) => number;
 
   createProduct: (
     productData: Omit<Product, 'id' | 'created_at' | 'updated_at'>,
@@ -564,6 +606,11 @@ export const useAccountingStore = create<AccountingState>()(
       businessSettings: { ...SEED_BUSINESS_SETTINGS },
       uoms: { ...SEED_UOMS },
       customers: { ...SEED_CUSTOMERS },
+      vendors: {},
+      vendorPrices: {},
+      vendorPriceHistory: {},
+      vendorPayments: {},
+      vendorChallanSeries: {},
       products: { ...SEED_PRODUCTS },
       productUnits: { ...SEED_PRODUCT_UNITS },
       productPrices: { ...SEED_PRODUCT_PRICES },
@@ -1200,6 +1247,302 @@ export const useAccountingStore = create<AccountingState>()(
         }
         get().logAudit('CUSTOMER_DELETED', 'CUSTOMER', id);
         return { success: true };
+      },
+
+      isVendorNumberTaken: (vendorNumber, excludeId) => {
+        const needle = (vendorNumber || '').trim().toUpperCase();
+        return Object.values(get().vendors).some(
+          (v) => v.id !== excludeId && (v.vendor_number || '').toUpperCase() === needle
+        );
+      },
+
+      suggestNextVendorNumber: () => {
+        let n = 1;
+        while (get().isVendorNumberTaken(`V-${n}`)) n += 1;
+        return `V-${n}`;
+      },
+
+      createVendor: (data) => {
+        const vendorNumber = (data.vendor_number || '').trim().toUpperCase() || get().suggestNextVendorNumber();
+        if (!data.vendor_name?.trim()) return { success: false, error: 'Vendor name is required.' };
+        if (get().isVendorNumberTaken(vendorNumber)) {
+          return { success: false, error: `Vendor number ${vendorNumber} is already in use.` };
+        }
+        const now = new Date().toISOString();
+        const vendor: Vendor = {
+          ...data,
+          vendor_number: vendorNumber,
+          id: `vend-${Date.now()}`,
+          is_active: data.is_active !== false,
+          created_at: now,
+          updated_at: now
+        };
+        set((state) => ({ vendors: { ...state.vendors, [vendor.id]: vendor } }));
+        persistDiff({ vendors: [vendor as unknown as Record<string, unknown>] });
+        get().logAudit('VENDOR_CREATED', 'VENDOR', vendor.id, vendor as unknown as Record<string, unknown>);
+        return { success: true, vendor };
+      },
+
+      updateVendor: (id, data) => {
+        const old = get().vendors[id];
+        if (!old) return { success: false, error: 'Vendor not found.' };
+        let patch = { ...data };
+        if (patch.vendor_number !== undefined) {
+          const number = (patch.vendor_number || '').trim().toUpperCase();
+          if (!number) return { success: false, error: 'Vendor number is required.' };
+          if (get().isVendorNumberTaken(number, id)) {
+            return { success: false, error: `Vendor number ${number} is already in use.` };
+          }
+          patch = { ...patch, vendor_number: number };
+        }
+        const updated: Vendor = { ...old, ...patch, updated_at: new Date().toISOString() };
+        set((state) => ({ vendors: { ...state.vendors, [id]: updated } }));
+        persistDiff({ vendors: [updated as unknown as Record<string, unknown>] });
+        get().logAudit('VENDOR_UPDATED', 'VENDOR', id, updated as unknown as Record<string, unknown>, old as unknown as Record<string, unknown>);
+        return { success: true };
+      },
+
+      getVendorProductPrice: (vendorId, productId, unitId) => {
+        const row = Object.values(get().vendorPrices).find(
+          (p) => p.vendor_id === vendorId && p.product_id === productId && p.unit_id === unitId
+        );
+        return row ? roundCurrency(row.price) : null;
+      },
+
+      setVendorProductPrice: ({ vendorId, productId, unitId, price }) => {
+        if (!(price >= 0) || !Number.isFinite(price)) {
+          return { success: false, error: 'Enter a valid purchase price.' };
+        }
+        const now = new Date().toISOString();
+        const state = get();
+        const existing = Object.values(state.vendorPrices).find(
+          (p) => p.vendor_id === vendorId && p.product_id === productId && p.unit_id === unitId
+        );
+        const row: VendorProductPrice = {
+          id: existing?.id || `vpr-${Date.now()}`,
+          vendor_id: vendorId, product_id: productId, unit_id: unitId,
+          price: roundCurrency(price),
+          created_at: existing?.created_at || now,
+          updated_at: now
+        };
+        const history: VendorPriceHistory = {
+          id: `vph-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          vendor_id: vendorId, product_id: productId, unit_id: unitId,
+          old_price: existing ? existing.price : null,
+          new_price: row.price, changed_at: now, changed_by: OWNER_ID
+        };
+        set((s) => ({
+          vendorPrices: { ...s.vendorPrices, [row.id]: row },
+          vendorPriceHistory: { ...s.vendorPriceHistory, [history.id]: history }
+        }));
+        persistDiff({
+          vendorPrices: [row as unknown as Record<string, unknown>],
+          vendorPriceHistory: [history as unknown as Record<string, unknown>]
+        });
+        get().logAudit('VENDOR_PRICE_SET', 'VENDOR', vendorId, row as unknown as Record<string, unknown>);
+        return { success: true };
+      },
+
+      clearVendorProductPrice: (vendorId, productId, unitId) => {
+        const existing = Object.values(get().vendorPrices).find(
+          (p) => p.vendor_id === vendorId && p.product_id === productId && p.unit_id === unitId
+        );
+        if (!existing) return { success: true };
+        set((s) => {
+          const next = { ...s.vendorPrices };
+          delete next[existing.id];
+          return { vendorPrices: next };
+        });
+        try {
+          window.electronAPI?.store.delete('vendorPrices', existing.id)?.catch(() => {});
+        } catch { /* memory only */ }
+        get().logAudit('VENDOR_PRICE_CLEARED', 'VENDOR', vendorId, null, existing as unknown as Record<string, unknown>);
+        return { success: true };
+      },
+
+      ensureVendorChallanSeries: (vendorId) => {
+        const existing = Object.values(get().vendorChallanSeries).find((s) => s.vendor_id === vendorId);
+        if (existing) return existing;
+        const row: VendorChallanSeries = {
+          id: `vcs-${Date.now()}`, vendor_id: vendorId,
+          next_number: 1, start_number: 1, created_at: new Date().toISOString()
+        };
+        set((s) => ({ vendorChallanSeries: { ...s.vendorChallanSeries, [row.id]: row } }));
+        persistDiff({ vendorChallanSeries: [row as unknown as Record<string, unknown>] });
+        return row;
+      },
+
+      createVendorStockReceipt: ({ vendorId, receiptDate, lines, notes = '', challanNumber }) => {
+        const state = get();
+        const vendor = state.vendors[vendorId];
+        if (!vendor) return { success: false, error: 'Vendor not found.' };
+        if (!vendor.is_active) return { success: false, error: 'Vendor is disabled.' };
+        if (!lines || lines.length === 0) return { success: false, error: 'Add at least one product.' };
+        for (const line of lines) {
+          if (!(line.quantity > 0) || !Number.isFinite(line.quantity)) {
+            return { success: false, error: 'Quantities must be greater than zero.' };
+          }
+          if (get().getVendorProductPrice(vendorId, line.productId, line.unitId) === null) {
+            const product = state.products[line.productId];
+            return { success: false, error: `Set a purchase price for ${product?.product_name || 'this product'} for this vendor first.` };
+          }
+        }
+        const now = new Date().toISOString();
+        const day = receiptDate || now;
+        const series = get().ensureVendorChallanSeries(vendorId);
+        const number = (challanNumber || '').trim() || `CH-${vendor.vendor_number}-${series.next_number}`;
+        const updatedSeries: VendorChallanSeries = {
+          ...series,
+          next_number: Number.isInteger(series.next_number) ? series.next_number + 1 : series.start_number + 1
+        };
+        const receiptId = `sr-${Date.now()}`;
+        const receipt: StockReceipt = {
+          id: receiptId,
+          receipt_number: number,
+          receipt_date: day,
+          supplier_name: vendor.vendor_name,
+          reference_number: number,
+          vendor_id: vendorId,
+          challan_number: number,
+          challan_date: day,
+          source: 'VENDOR',
+          notes,
+          status: 'RECEIVED',
+          created_at: now,
+          updated_at: now
+        };
+        const items: Record<string, StockReceiptItem> = {};
+        const movements: Record<string, InventoryMovement> = {};
+        lines.forEach((line, index) => {
+          const unitCost = get().getVendorProductPrice(vendorId, line.productId, line.unitId)!;
+          const itemId = `sri-${receiptId}-${index + 1}`;
+          items[itemId] = {
+            id: itemId, stock_receipt_id: receiptId,
+            product_id: line.productId, unit_id: line.unitId,
+            quantity: line.quantity, unit_cost: unitCost,
+            total_cost: roundCurrency(line.quantity * unitCost), created_at: now
+          };
+          const movId = `im-${Date.now()}-${index + 1}`;
+          movements[movId] = {
+            id: movId, product_id: line.productId, unit_id: line.unitId,
+            quantity: line.quantity, movement_type: 'STOCK_IN',
+            movement_date: day, reference_type: 'STOCK_RECEIPT', reference_id: receiptId,
+            notes: `Purchase challan ${number} from ${vendor.vendor_name}`,
+            created_at: now, created_by: OWNER_ID
+          };
+        });
+        set((s) => ({
+          stockReceipts: { ...s.stockReceipts, [receiptId]: receipt },
+          stockReceiptItems: { ...s.stockReceiptItems, ...items },
+          inventoryMovements: { ...s.inventoryMovements, ...movements },
+          vendorChallanSeries: { ...s.vendorChallanSeries, [updatedSeries.id]: updatedSeries }
+        }));
+        persistDiff({
+          stockReceipts: [receipt as unknown as Record<string, unknown>],
+          stockReceiptItems: Object.values(items) as unknown as Record<string, unknown>[],
+          inventoryMovements: Object.values(movements) as unknown as Record<string, unknown>[],
+          vendorChallanSeries: [updatedSeries as unknown as Record<string, unknown>]
+        });
+        get().logAudit('VENDOR_STOCK_RECEIVED', 'STOCK_RECEIPT', receiptId, receipt as unknown as Record<string, unknown>);
+        return { success: true, receiptId };
+      },
+
+      getWeightedAverageCost: (productId, unitId) => {
+        const { stockReceipts, stockReceiptItems } = get();
+        let qty = 0;
+        let cost = 0;
+        for (const item of Object.values(stockReceiptItems)) {
+          if (item.product_id !== productId || item.unit_id !== unitId) continue;
+          const receipt = stockReceipts[item.stock_receipt_id];
+          if (receipt && receipt.status === 'CANCELLED') continue;
+          qty = roundCurrency(qty + item.quantity);
+          cost = roundCurrency(cost + item.total_cost);
+        }
+        return qty > 0 ? roundCurrency(cost / qty) : 0;
+      },
+
+      recordVendorPayment: ({ vendorId, amount, paymentDate, paymentMethod, referenceNumber = '', notes = '' }) => {
+        if (!(amount > 0) || !Number.isFinite(amount)) {
+          return { success: false, error: 'Payment amount must be greater than zero.' };
+        }
+        if (!get().vendors[vendorId]) return { success: false, error: 'Vendor not found.' };
+        const now = new Date().toISOString();
+        const payment: VendorPayment = {
+          id: `vp-${Date.now()}`, vendor_id: vendorId,
+          payment_date: paymentDate || now, amount: roundCurrency(amount),
+          payment_method: paymentMethod, reference_number: referenceNumber, notes,
+          status: 'ACTIVE', created_at: now, updated_at: now
+        };
+        set((s) => ({ vendorPayments: { ...s.vendorPayments, [payment.id]: payment } }));
+        persistDiff({ vendorPayments: [payment as unknown as Record<string, unknown>] });
+        get().logAudit('VENDOR_PAYMENT_RECORDED', 'VENDOR', vendorId, payment as unknown as Record<string, unknown>);
+        return { success: true, paymentId: payment.id };
+      },
+
+      cancelVendorPayment: (paymentId, reason) => {
+        const payment = get().vendorPayments[paymentId];
+        if (!payment) return { success: false, error: 'Vendor payment not found.' };
+        if (payment.status !== 'ACTIVE') {
+          return { success: false, error: 'This payment has already been cancelled.' };
+        }
+        const cancelled: VendorPayment = {
+          ...payment,
+          status: 'CANCELLED',
+          notes: payment.notes ? `${payment.notes} | Cancelled: ${reason}` : `Cancelled: ${reason}`,
+          updated_at: new Date().toISOString()
+        };
+        set((s) => ({ vendorPayments: { ...s.vendorPayments, [paymentId]: cancelled } }));
+        persistDiff({ vendorPayments: [cancelled as unknown as Record<string, unknown>] });
+        get().logAudit(
+          'VENDOR_PAYMENT_CANCELLED', 'VENDOR', payment.vendor_id,
+          cancelled as unknown as Record<string, unknown>,
+          payment as unknown as Record<string, unknown>,
+          { reason }
+        );
+        return { success: true };
+      },
+
+      getVendorOutstanding: (vendorId) => {
+        const { stockReceipts, stockReceiptItems, vendorPayments } = get();
+        const receiptIds = new Set(
+          Object.values(stockReceipts)
+            .filter((r) => r.vendor_id === vendorId && r.status === 'RECEIVED')
+            .map((r) => r.id)
+        );
+        const purchased = Object.values(stockReceiptItems)
+          .filter((i) => receiptIds.has(i.stock_receipt_id))
+          .reduce((s, i) => roundCurrency(s + i.total_cost), 0);
+        const paid = Object.values(vendorPayments)
+          .filter((p) => p.vendor_id === vendorId && p.status === 'ACTIVE')
+          .reduce((s, p) => roundCurrency(s + p.amount), 0);
+        return roundCurrency(Math.max(0, purchased - paid));
+      },
+
+      getVendorLedger: (vendorId) => {
+        const { stockReceipts, stockReceiptItems, vendorPayments } = get();
+        const entries: Array<{
+          id: string; date: string; type: 'PURCHASE' | 'PAYMENT'; reference: string; debit: number; credit: number;
+        }> = [];
+        for (const receipt of Object.values(stockReceipts)) {
+          if (receipt.vendor_id !== vendorId || receipt.status !== 'RECEIVED') continue;
+          const total = Object.values(stockReceiptItems)
+            .filter((i) => i.stock_receipt_id === receipt.id)
+            .reduce((s, i) => roundCurrency(s + i.total_cost), 0);
+          entries.push({
+            id: receipt.id, date: receipt.challan_date || receipt.receipt_date,
+            type: 'PURCHASE', reference: receipt.challan_number || receipt.receipt_number,
+            debit: total, credit: 0
+          });
+        }
+        for (const payment of Object.values(vendorPayments)) {
+          if (payment.vendor_id !== vendorId || payment.status !== 'ACTIVE') continue;
+          entries.push({
+            id: payment.id, date: payment.payment_date, type: 'PAYMENT',
+            reference: payment.reference_number || `VP-${payment.id.slice(-6)}`,
+            debit: 0, credit: payment.amount
+          });
+        }
+        return entries.sort((a, b) => a.date.localeCompare(b.date));
       },
 
       createProduct: (productData, initialPrice, pcsPerBox) => {
@@ -2799,6 +3142,7 @@ export const useAccountingStore = create<AccountingState>()(
             igst: financials.igst,
             extra_charges: 0,
             line_total: financials.lineTotal,
+            cost_price_snapshot: get().getWeightedAverageCost(item.productId, item.unitId),
             created_at: now
           };
 
@@ -2820,14 +3164,14 @@ export const useAccountingStore = create<AccountingState>()(
         });
 
         const totals = calculateInvoiceTotals(calculatedItemsForTotals, otherCharges);
-        // Amount-first entry wins: the percent is derived from the exact rupees
-        // the user typed (and both stay clamped to the original bill).
-        const frozenDiscountAmount = discountAmount === undefined
-          ? computeDiscountAmount(totals.grandTotal, discountPercent)
-          : clampDiscountAmount(totals.grandTotal, discountAmount);
+        // Concession is on the PRE-GST taxable value; GST is then recalculated
+        // on the discounted amount. Amount-first entry wins and derives the
+        // percentage from the exact rupees the user typed.
         const frozenDiscountPercent = discountAmount === undefined
           ? normalizeDiscountPercent(discountPercent)
-          : percentFromAmount(totals.grandTotal, frozenDiscountAmount);
+          : percentFromAmount(totals.taxableAmount, discountAmount);
+        const discounted = applyInvoiceDiscount(totals, frozenDiscountPercent, discountAmount);
+        const frozenDiscountAmount = discounted.discountAmount;
 
         // PERSIST IMMUTABLE SNAPSHOTS
         const newInvoice: Invoice = {
@@ -2842,12 +3186,14 @@ export const useAccountingStore = create<AccountingState>()(
           document_type: documentType,
           subtotal: totals.subtotal,
           discount: totals.discount,
-          taxable_amount: totals.taxableAmount,
-          cgst: totals.cgst,
-          sgst: totals.sgst,
-          igst: totals.igst,
+          taxable_amount: discounted.taxableAmount,
+          cgst: discounted.cgst,
+          sgst: discounted.sgst,
+          igst: discounted.igst,
           other_charges: totals.otherCharges,
-          grand_total: totals.grandTotal,
+          grand_total: discounted.grandTotal,
+          original_grand_total: totals.grandTotal,
+          discount_basis: 'TAXABLE',
           discount_percent: frozenDiscountPercent,
           discount_amount: frozenDiscountAmount,
           customer_snapshot: {
@@ -2915,7 +3261,8 @@ export const useAccountingStore = create<AccountingState>()(
             invoiceNumber: effectiveNumber,
             fy,
             customerName: customer.customer_name,
-            grandTotal: totals.grandTotal,
+            grandTotal: discounted.grandTotal,
+            originalGrandTotal: totals.grandTotal,
             discountPercent: frozenDiscountPercent,
             discountAmount: frozenDiscountAmount,
             status
@@ -3283,6 +3630,7 @@ export const useAccountingStore = create<AccountingState>()(
               igst: financials.igst,
               extra_charges: 0,
               line_total: financials.lineTotal,
+              cost_price_snapshot: prev?.cost_price_snapshot ?? get().getWeightedAverageCost(line.productId, line.unitId),
               created_at: prev?.created_at ?? now
             };
           });
@@ -3295,28 +3643,49 @@ export const useAccountingStore = create<AccountingState>()(
         }
 
         const totals = calculateInvoiceTotals(nextItems, nextOther);
-        const nextDiscountAmount = patch.discountAmount === undefined
-          ? (patch.discountPercent === undefined
-              ? computeDiscountAmount(totals.grandTotal, invoice.discount_percent ?? 0)
-              : computeDiscountAmount(totals.grandTotal, patch.discountPercent))
-          : clampDiscountAmount(totals.grandTotal, patch.discountAmount);
-        const nextDiscountPercent = patch.discountAmount === undefined
-          ? (patch.discountPercent === undefined
-              ? normalizeDiscountPercent(invoice.discount_percent ?? 0)
-              : normalizeDiscountPercent(patch.discountPercent))
-          : percentFromAmount(totals.grandTotal, nextDiscountAmount);
+        const discountEdited = patch.discountAmount !== undefined || patch.discountPercent !== undefined;
+        const taxableBasis = discountEdited || invoice.discount_basis === 'TAXABLE';
+        let nextTotals = totals;
+        let nextDiscountAmount: number;
+        let nextDiscountPercent: number;
+        if (taxableBasis) {
+          const requestedAmount = patch.discountAmount;
+          nextDiscountPercent = requestedAmount === undefined
+            ? (patch.discountPercent === undefined
+                ? normalizeDiscountPercent(invoice.discount_percent ?? 0)
+                : normalizeDiscountPercent(patch.discountPercent))
+            : percentFromAmount(totals.taxableAmount, requestedAmount);
+          const discounted = applyInvoiceDiscount(totals, nextDiscountPercent, requestedAmount);
+          nextDiscountAmount = discounted.discountAmount;
+          nextTotals = {
+            ...totals,
+            taxableAmount: discounted.taxableAmount,
+            cgst: discounted.cgst,
+            sgst: discounted.sgst,
+            igst: discounted.igst,
+            grandTotal: discounted.grandTotal
+          };
+        } else {
+          // Legacy GRAND-basis rows keep their original concession semantics.
+          nextDiscountPercent = normalizeDiscountPercent(invoice.discount_percent ?? 0);
+          nextDiscountAmount = computeDiscountAmount(totals.grandTotal, nextDiscountPercent);
+        }
         const updated: Invoice = {
           ...invoice,
           customer_id: nextCustomerId,
           invoice_date: nextDate,
           subtotal: totals.subtotal,
           discount: totals.discount,
-          taxable_amount: totals.taxableAmount,
-          cgst: totals.cgst,
-          sgst: totals.sgst,
-          igst: totals.igst,
+          taxable_amount: nextTotals.taxableAmount,
+          cgst: nextTotals.cgst,
+          sgst: nextTotals.sgst,
+          igst: nextTotals.igst,
           other_charges: totals.otherCharges,
-          grand_total: totals.grandTotal,
+          grand_total: nextTotals.grandTotal,
+          original_grand_total: taxableBasis
+            ? totals.grandTotal
+            : invoice.original_grand_total ?? invoice.grand_total,
+          discount_basis: taxableBasis ? 'TAXABLE' : 'GRAND',
           discount_percent: nextDiscountPercent,
           discount_amount: nextDiscountAmount,
           notes: patch.notes === undefined ? invoice.notes : patch.notes,
@@ -3761,6 +4130,11 @@ export const useAccountingStore = create<AccountingState>()(
         const seedMaps: Array<[Record<string, unknown>, Record<string, unknown>, string]> = [
           [before.uoms as unknown as Record<string, unknown>, SEED_UOMS as unknown as Record<string, unknown>, 'uoms'],
           [before.customers as unknown as Record<string, unknown>, SEED_CUSTOMERS as unknown as Record<string, unknown>, 'customers'],
+          [before.vendors as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendors'],
+          [before.vendorPrices as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorPrices'],
+          [before.vendorPriceHistory as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorPriceHistory'],
+          [before.vendorPayments as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorPayments'],
+          [before.vendorChallanSeries as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorChallanSeries'],
           [before.products as unknown as Record<string, unknown>, SEED_PRODUCTS as unknown as Record<string, unknown>, 'products'],
           [before.productUnits as unknown as Record<string, unknown>, SEED_PRODUCT_UNITS as unknown as Record<string, unknown>, 'productUnits'],
           [before.productPrices as unknown as Record<string, unknown>, SEED_PRODUCT_PRICES as unknown as Record<string, unknown>, 'productPrices'],
@@ -3793,6 +4167,11 @@ export const useAccountingStore = create<AccountingState>()(
           businessSettings: { ...SEED_BUSINESS_SETTINGS },
           uoms: { ...SEED_UOMS },
           customers: { ...SEED_CUSTOMERS },
+          vendors: {},
+          vendorPrices: {},
+          vendorPriceHistory: {},
+          vendorPayments: {},
+          vendorChallanSeries: {},
           products: { ...SEED_PRODUCTS },
           productUnits: { ...SEED_PRODUCT_UNITS },
           productPrices: { ...SEED_PRODUCT_PRICES },

@@ -7,7 +7,9 @@ import { invoiceDiscountAmount, invoiceNetPayable } from '../utils/invoiceDiscou
 import {
   Plus,
   Search,
-  Edit2
+  Edit2,
+  Lock,
+  RotateCcw
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
@@ -18,6 +20,29 @@ import { customerMatchesQuery } from '../components/common/CustomerPicker';
 interface CustomersViewProps {
   onSelectCustomerForBilling?: (customerId: string) => void;
   onOpenInvoice?: (invoiceId: string) => void;
+}
+
+/** Only the owner passcode may disable a customer. Browser dev uses 1234. */
+async function verifyOwnerPasscode(code: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const bridge = window.electronAPI?.passcode;
+    const legacy = window.electronAPI?.auth;
+    if (bridge) {
+      const result = await bridge.verify(code);
+      if (result.ok && result.role !== 'counter') return { ok: true };
+      return { ok: false, error: result.ok ? 'Owner passcode required.' : 'Incorrect passcode.' };
+    }
+    if (legacy) {
+      const result = await legacy.login(code);
+      if (result.ok && result.role !== 'counter') return { ok: true };
+      return { ok: false, error: result.ok ? 'Owner passcode required.' : 'Incorrect passcode.' };
+    }
+    return code === '1234'
+      ? { ok: true }
+      : { ok: false, error: 'Incorrect passcode.' };
+  } catch {
+    return { ok: false, error: 'Passcode verification unavailable.' };
+  }
 }
 
 export const CustomersView: React.FC<CustomersViewProps> = ({
@@ -35,7 +60,8 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     invoices,
     invoicePayments,
     getCustomerLedger,
-    auditLogs
+    auditLogs,
+    logAudit
   } = useAccountingStore();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -48,6 +74,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   // must not pop the drawer open, and saving must not depend on it.
   const [editingCustomerId, setEditingCustomerId] = useState<string | null>(null);
   const [formError, setFormError] = useState('');
+  const [showDisabled, setShowDisabled] = useState(false);
+  const [pendingDisableId, setPendingDisableId] = useState<string | null>(null);
+  const [disablePasscode, setDisablePasscode] = useState('');
+  const [disableError, setDisableError] = useState('');
+  const [disableBusy, setDisableBusy] = useState(false);
 
   // Form states
   const [formData, setFormData] = useState({
@@ -71,7 +102,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   });
 
   const allCustomers = Object.values(customers);
-  const filteredCustomers = allCustomers.filter((c) => customerMatchesQuery(c, searchQuery));
+  const filteredCustomers = allCustomers.filter(
+    (c) => c.is_active !== showDisabled && customerMatchesQuery(c, searchQuery)
+  );
   const childCustomersByParent = new Map<string, Customer[]>();
   for (const c of filteredCustomers) {
     if (c.parent_customer_id && customers[c.parent_customer_id]) {
@@ -108,6 +141,44 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     });
     setFormError('');
     setIsCreateModalOpen(true);
+  };
+
+  const handleOpenDisable = (id: string) => {
+    setPendingDisableId(id);
+    setDisablePasscode('');
+    setDisableError('');
+  };
+
+  const handleDisableConfirm = async () => {
+    if (!pendingDisableId || disableBusy) return;
+    setDisableBusy(true);
+    try {
+      const verified = await verifyOwnerPasscode(disablePasscode);
+      if (!verified.ok) {
+        setDisableError(verified.error || 'Incorrect passcode.');
+        return;
+      }
+      const result = updateCustomer(pendingDisableId, { is_active: false });
+      if (!result.success) {
+        setDisableError(result.error || 'Customer could not be disabled.');
+        return;
+      }
+      logAudit('CUSTOMER_DISABLED', 'CUSTOMER', pendingDisableId, { is_active: false }, { is_active: true });
+      setSelectedCustomerId(null);
+      setPendingDisableId(null);
+      setDisablePasscode('');
+    } finally {
+      setDisableBusy(false);
+    }
+  };
+
+  const handleEnable = (id: string) => {
+    const result = updateCustomer(id, { is_active: true });
+    if (!result.success) {
+      setFormError(result.error || 'Customer could not be enabled.');
+      return;
+    }
+    logAudit('CUSTOMER_ENABLED', 'CUSTOMER', id, { is_active: true }, { is_active: false });
   };
 
   const handleOpenEdit = (c: Customer) => {
@@ -253,15 +324,35 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               <Plus className="w-3.5 h-3.5" />
               <span>{t('customers.add')}</span>
             </Button>
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={() => {
+                setShowDisabled((prev) => !prev);
+                setSelectedCustomerId(null);
+              }}
+              title={showDisabled ? 'Back to active customers' : 'Show disabled customers'}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{showDisabled ? 'Active Customers' : 'Disabled Customers'}</span>
+            </Button>
           </>
         }
       />
 
       {/* Main Customers Table */}
       <TableShell>
-        <div className="overflow-x-auto">
-          <Table className="text-left border-collapse">
+          <Table className="w-full table-fixed text-left border-collapse [&_th]:px-2 [&_td]:px-2 [&_th]:py-2 [&_td]:py-2">
             <caption className="sr-only">{t('customers.caption')}</caption>
+            <colgroup>
+              <col style={{ width: '20%' }} />
+              <col style={{ width: '10%' }} />
+              <col style={{ width: '11%' }} />
+              <col style={{ width: '16%' }} />
+              <col style={{ width: '11%' }} />
+              <col style={{ width: '12%' }} />
+              <col style={{ width: '20%' }} />
+            </colgroup>
             <THead>
               <TR className="hover:bg-transparent">
                 <TH scope="col">{t('customers.thEntity')}</TH>
@@ -270,14 +361,13 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                 <TH scope="col">{t('customers.thGst')}</TH>
                 <TH scope="col">{t('customers.thContact')}</TH>
                 <TH scope="col" className="text-right">{t('customers.thOutstanding')}</TH>
-                <TH scope="col" className="text-center">{t('customers.thStatus')}</TH>
                 <TH scope="col" className="text-right px-4">{t('customers.thActions')}</TH>
               </TR>
             </THead>
             <TBody>
               {filteredCustomers.length === 0 ? (
                 <tr>
-                  <TD colSpan={8} className="py-8 text-center text-muted-foreground text-xs">
+                  <TD colSpan={7} className="py-8 text-center text-muted-foreground text-xs">
                     {t('customers.empty')}
                   </TD>
                 </tr>
@@ -296,7 +386,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       }}
                     >
                       <TD>
-                        <div className="font-semibold group-hover:text-foreground">
+                        <div className="font-semibold truncate group-hover:text-foreground" title={cust.customer_name}>
                           {cust.customer_name}
                         </div>
                         {childFirms.length > 0 && (
@@ -305,11 +395,11 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                           </div>
                         )}
                         {cust.gujarati_name?.trim() ? (
-                          <div className="text-xs text-foreground/80">
+                          <div className="text-xs text-foreground/80 truncate" title={cust.gujarati_name}>
                             {cust.gujarati_name}
                           </div>
                         ) : null}
-                        <div className="text-[11px] text-muted-foreground font-mono">
+                        <div className="text-[11px] text-muted-foreground font-mono truncate">
                           <span className="font-bold text-foreground">{cust.customer_number || '—'}</span>
                           {' '}• ID: #{cust.id}
                         </div>
@@ -322,16 +412,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                       </TD>
 
                       <TD>
-                        <span className="font-mono text-foreground">{cust.city}, {cust.state}</span>
+                        <span className="font-mono text-foreground block truncate" title={`${cust.city}, ${cust.state}`}>{cust.city}, {cust.state}</span>
                       </TD>
 
                       <TD className="font-mono text-[11px]">
-                        <div className="text-foreground font-semibold">{cust.gst_number || t('common.unregistered')}</div>
-                        <div className="text-muted-foreground">{cust.pan}</div>
+                        <div className="text-foreground font-semibold truncate" title={cust.gst_number || ''}>{cust.gst_number || t('common.unregistered')}</div>
+                        <div className="text-muted-foreground truncate">{cust.pan}</div>
                       </TD>
 
                       <TD className="text-[11px] text-muted-foreground">
-                        <div>{cust.mobile}</div>
+                        <div className="truncate">{cust.mobile}</div>
                       </TD>
 
                       <TD className="text-right font-mono">
@@ -344,15 +434,9 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         </span>
                       </TD>
 
-                      <TD className="text-center">
-                        <Badge variant={cust.is_active ? 'success' : 'neutral'}>
-                          {cust.is_active ? t('common.active') : t('common.inactive')}
-                        </Badge>
-                      </TD>
-
                       <TD className="text-right" onClick={(e) => e.stopPropagation()}>
                         <div className="flex items-center justify-end gap-1.5">
-                          {onSelectCustomerForBilling && (
+                          {!showDisabled && onSelectCustomerForBilling && (
                             <Button
                               variant="primary"
                               size="sm"
@@ -363,16 +447,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                               {t('customers.rowBill')}
                             </Button>
                           )}
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => handleOpenCreate(cust.id)}
-                            title="Add a firm under this customer"
-                            className="text-[11px] px-2 py-1"
-                          >
-                            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                            Firm
-                          </Button>
+                          {!showDisabled && (
+                            <Button
+                              variant="secondary"
+                              size="icon"
+                              onClick={() => handleOpenCreate(cust.id)}
+                              title="Add a firm under this customer"
+                            >
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                            </Button>
+                          )}
                           <Button
                             variant="secondary"
                             size="icon"
@@ -380,6 +464,14 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                             title={t('customers.editTitle')}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            variant={showDisabled ? 'primary' : 'secondary'}
+                            size="icon"
+                            onClick={() => showDisabled ? handleEnable(cust.id) : handleOpenDisable(cust.id)}
+                            title={showDisabled ? 'Enable this customer again' : 'Disable this customer (owner passcode required)'}
+                          >
+                            {showDisabled ? <RotateCcw className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
                           </Button>
                         </div>
                       </TD>
@@ -395,28 +487,23 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
                         }}
                       >
                         <TD>
-                          <div className="pl-5 font-semibold">
+                          <div className="pl-5 font-semibold truncate" title={firm.customer_name}>
                             <span className="text-muted-foreground">↳</span>{' '}
                             {firm.firm_label ? `${firm.firm_label} — ` : ''}{firm.customer_name}
                           </div>
-                          <div className="pl-5 text-[10px] text-muted-foreground font-mono">
+                          <div className="pl-5 text-[10px] text-muted-foreground font-mono truncate">
                             firm of {cust.customer_name}
                           </div>
                         </TD>
                         <TD className="font-mono text-xs font-bold">{firm.customer_number || '—'}</TD>
-                        <TD className="font-mono text-foreground">{firm.city}, {firm.state}</TD>
+                        <TD className="font-mono text-foreground truncate" title={`${firm.city}, ${firm.state}`}>{firm.city}, {firm.state}</TD>
                         <TD className="font-mono text-[11px]">
-                          <div className="text-foreground font-semibold">{firm.gst_number || t('common.unregistered')}</div>
-                          <div className="text-muted-foreground">{firm.pan}</div>
+                          <div className="text-foreground font-semibold truncate" title={firm.gst_number || ''}>{firm.gst_number || t('common.unregistered')}</div>
+                          <div className="text-muted-foreground truncate">{firm.pan}</div>
                         </TD>
-                        <TD className="text-[11px] text-muted-foreground">{firm.mobile}</TD>
+                        <TD className="text-[11px] text-muted-foreground truncate">{firm.mobile}</TD>
                         <TD className="text-right font-mono font-bold">
                           {formatINR(getCustomerOutstanding(firm.id))}
-                        </TD>
-                        <TD className="text-center">
-                          <Badge variant={firm.is_active ? 'success' : 'neutral'}>
-                            {firm.is_active ? t('common.active') : t('common.inactive')}
-                          </Badge>
                         </TD>
                         <TD className="text-right" onClick={(e) => e.stopPropagation()}>
                           <div className="flex items-center justify-end gap-1.5">
@@ -434,7 +521,6 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
               )}
             </TBody>
           </Table>
-        </div>
       </TableShell>
 
       {/* Customer 360 Detail Drawer / Modal */}
@@ -1010,6 +1096,44 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Disable confirmation — owner passcode required */}
+      <Modal
+        isOpen={Boolean(pendingDisableId)}
+        onClose={() => { setPendingDisableId(null); setDisablePasscode(''); setDisableError(''); }}
+        title="Disable customer"
+        subtitle={pendingDisableId ? `${customers[pendingDisableId]?.customer_name || ''} (${customers[pendingDisableId]?.customer_number || ''})` : ''}
+        maxWidth="md"
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-muted-foreground leading-relaxed">
+            The customer will disappear from the list, challan creation and billing. It will still
+            appear in Party Payments while money is owed, and while unbilled challans remain.
+            Enter the owner passcode to confirm.
+          </p>
+          {disableError && <Alert tone="destructive">{disableError}</Alert>}
+          <div>
+            <Label className="mb-1">Owner passcode</Label>
+            <Input
+              type="password"
+              autoFocus
+              value={disablePasscode}
+              onChange={(e) => { setDisablePasscode(e.target.value); setDisableError(''); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') void handleDisableConfirm(); }}
+              placeholder="Enter passcode"
+              aria-label="Owner passcode"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button variant="secondary" size="sm" onClick={() => setPendingDisableId(null)}>
+              {t('common.cancel')}
+            </Button>
+            <Button variant="primary" size="sm" disabled={!disablePasscode || disableBusy} onClick={() => void handleDisableConfirm()}>
+              {disableBusy ? 'Verifying…' : 'Disable customer'}
+            </Button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

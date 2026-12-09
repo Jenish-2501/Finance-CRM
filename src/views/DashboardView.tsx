@@ -3,6 +3,7 @@ import { useAccountingStore } from '../store/accountingStore';
 import { formatINR, roundCurrency, formatDateDMY } from '../utils/calculations';
 import { invoiceDisplayNumber } from '../utils/invoiceNumber';
 import { invoiceNetPayable } from '../utils/invoiceDiscount';
+import { buildProfitabilityModel } from '../utils/profitability';
 import {
   TrendingUp,
   CreditCard,
@@ -35,7 +36,9 @@ const MONTHS = 6;
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpenInvoice }) => {
   const { t } = useT();
-  const { invoices, invoicePayments, customers, customerInventoryMovements } = useAccountingStore();
+  const {
+    invoices, invoiceItems, invoicePayments, customers, customerInventoryMovements, vendorPayments
+  } = useAccountingStore();
 
   const buckets = useMemo(() => lastMonths(MONTHS), []);
   const idxOf = useMemo(() => {
@@ -123,6 +126,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpen
   const activePayments = Object.values(invoicePayments).filter((p) => p.status === 'ACTIVE');
   const totalCollections = activePayments.reduce((s, p) => roundCurrency(s + p.amount), 0);
   const totalOutstanding = Math.max(0, roundCurrency(totalSales - totalCollections));
+  const profit = buildProfitabilityModel({
+    invoices, invoiceItems, invoicePayments, vendorPayments, customers
+  });
 
   const cur = MONTHS - 1;
   const prev = MONTHS - 2;
@@ -221,6 +227,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ onNavigate, onOpen
           tone="warning"
           valueClassName="text-amber-900 dark:text-amber-200"
           subClassName="text-amber-700 dark:text-amber-300"
+        />
+        <KpiCard
+          label="Net income (cash)"
+          value={formatINR(profit.cash.net)}
+          sub={`Income ${formatINR(profit.cash.income)} • Expense ${formatINR(profit.cash.expense)}`}
+          icon={<TrendingUp className="w-4 h-4" />}
+          tone="primary"
         />
         <KpiCard
           label={t('dashboard.kpiField')}

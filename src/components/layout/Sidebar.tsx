@@ -16,7 +16,8 @@ import {
   Tag,
   DatabaseBackup,
   Languages,
-  BadgePercent
+  BadgePercent,
+  Building2
 } from 'lucide-react';
 
 export type NavigationTab =
@@ -26,6 +27,7 @@ export type NavigationTab =
   | 'payments'
   | 'discounts'
   | 'customers'
+  | 'vendors'
   | 'products'
   | 'company-inventory'
   | 'customer-inventory'
@@ -46,7 +48,7 @@ interface SidebarProps {
 // Counter-staff workspace: challan entry (Customer Inventory), product
 // catalog and customer master data only — billing, invoices, payments,
 // reports and administration are hidden, not merely disabled.
-const COUNTER_ALLOWED_TABS: NavigationTab[] = ['customer-inventory', 'products', 'customers'];
+const COUNTER_ALLOWED_TABS: NavigationTab[] = ['customer-inventory', 'products', 'customers', 'vendors'];
 
 export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, role = 'super' }) => {
   const { t } = useT();
@@ -74,6 +76,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, role 
       title: t('nav.sections.master'),
       items: [
         { id: 'customers' as NavigationTab, label: t('nav.customers'), icon: Users },
+        { id: 'vendors' as NavigationTab, label: t('nav.vendors'), icon: Building2 },
         { id: 'products' as NavigationTab, label: t('nav.products'), icon: Package }
       ]
     },

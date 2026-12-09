@@ -5,7 +5,7 @@ import { useAccountingStore } from '../../store/accountingStore';
 import { calculateLineItemFinancials, formatINR, getCustomerStateCode, roundCurrency, formatDateDMY, kolkataCalendarDay } from '../../utils/calculations';
 import { useT } from '../../i18n';
 import { invoiceDisplayNumber } from '../../utils/invoiceNumber';
-import { resolveDiscountInput, invoiceNetPayable } from '../../utils/invoiceDiscount';
+import { resolveDiscountInput, invoiceDiscountAmount } from '../../utils/invoiceDiscount';
 
 interface InvoiceEditModalProps {
   invoice: Invoice;
@@ -55,10 +55,15 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
   const [otherCharges, setOtherCharges] = useState(String(invoice.other_charges));
   const [discountInput, setDiscountInput] = useState(String(invoice.discount_percent ?? 0));
   const [discountMode, setDiscountMode] = useState<'percent' | 'amount'>('percent');
+  // On v27 invoices the stored taxable value is already discounted, so the
+  // pre-discount base is taxable + concession. Legacy rows use grand_total.
+  const discountBase = invoice.discount_basis === 'TAXABLE'
+    ? roundCurrency(invoice.taxable_amount + invoiceDiscountAmount(invoice))
+    : invoice.grand_total;
   const appliedDiscount = resolveDiscountInput(
     toAmount(discountInput),
     discountMode,
-    invoice.grand_total
+    discountBase
   );
   const [notes, setNotes] = useState(invoice.notes);
   const [lines, setLines] = useState<EditLine[]>(() =>
@@ -393,13 +398,7 @@ export const InvoiceEditModal: React.FC<InvoiceEditModalProps> = ({
           />
           <p className="text-[10px] text-muted-foreground mt-0.5">
             {appliedDiscount.amount > 0
-              ? `Payable ${formatINR(
-                  invoiceNetPayable({
-                    ...invoice,
-                    discount_percent: appliedDiscount.percent,
-                    discount_amount: appliedDiscount.amount
-                  })
-                )}`
+              ? `Concession ${formatINR(appliedDiscount.amount)} before GST — GST is charged on the reduced amount.`
               : 'No discount applied.'}
           </p>
         </div>

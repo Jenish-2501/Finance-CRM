@@ -16,6 +16,7 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { Button, Card, CardHeader, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Alert, Input, DateInput, Label, Select } from '../components/ui';
 import { CustomerPicker, firstCustomerId } from '../components/common/CustomerPicker';
+import { selectableCustomers } from '../utils/customerStatus';
 import { DeliveryChallanPrintView } from '../components/challan/DeliveryChallanPrintView';
 import { ChallanEditModal } from '../components/challan/ChallanEditModal';
 import { useT } from '../i18n';
@@ -170,9 +171,10 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
 
   // Fall back to the first real customer when a stored id is gone
   // (e.g. seed-only 'cust-1' in a live database) so pickers never sit empty.
-  const effectiveCustomerId = firstCustomerId(customers, selectedCustomerId);
-  const effectiveDispatchCustomerId = firstCustomerId(customers, dispatchForm.customerId);
-  const effectiveReturnCustomerId = firstCustomerId(customers, returnForm.customerId);
+  const pickerCustomers = selectableCustomers(customers, customerInventoryMovements, invoiceAllocations, invoices);
+  const effectiveCustomerId = firstCustomerId(pickerCustomers, selectedCustomerId);
+  const effectiveDispatchCustomerId = firstCustomerId(pickerCustomers, dispatchForm.customerId);
+  const effectiveReturnCustomerId = firstCustomerId(pickerCustomers, returnForm.customerId);
 
   useEffect(() => {
     setHoldingsPage(1);
@@ -665,7 +667,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                 <CustomerPicker
                   value={effectiveCustomerId}
                   onChange={(id) => setSelectedCustomerId(id)}
-                  customers={customers}
+                  customers={pickerCustomers}
                 />
               </div>
             </div>
@@ -1124,7 +1126,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                     referenceId: suggestNextDocumentNumber(id, 'DISPATCH')
                   });
                 }}
-                customers={customers}
+                customers={pickerCustomers}
               />
             </div>
 
@@ -1399,7 +1401,7 @@ export const CustomerInventoryView: React.FC<CustomerInventoryViewProps> = ({
                     items: [initialReturnLineFor(id)]
                   });
                 }}
-                customers={customers}
+                customers={pickerCustomers}
               />
             </div>
 

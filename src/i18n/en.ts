@@ -45,6 +45,7 @@ export const en = {
     ledger: 'Customer Ledger',
     customerCredit: 'Customer Credit',
     customers: 'Customers',
+    vendors: 'Vendors',
     products: 'Products & UOM',
     companyInventory: 'Company Stock',
     customerInventory: 'Challan',

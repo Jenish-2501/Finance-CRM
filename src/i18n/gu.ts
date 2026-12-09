@@ -45,6 +45,7 @@ export const gu: EnDictionary = {
     ledger: "ગ્રાહક ખાતાવહી",
     customerCredit: "ગ્રાહક ક્રેડિટ",
     customers: "ગ્રાહકો",
+    vendors: "વિક્રેતાઓ",
     products: "પ્રોડક્ટ અને એકમ (UOM)",
     companyInventory: "કંપની સ્ટોક",
     customerInventory: "ચલણ",

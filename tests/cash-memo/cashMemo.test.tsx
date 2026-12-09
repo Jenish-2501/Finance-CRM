@@ -173,7 +173,7 @@ describe('cash memos — cash sale without burning a GST number', () => {
     expect(Object.values(s.invoicePayments).filter((p) => p.invoice_id === gst1)).toHaveLength(0);
   });
 
-  it('rides the party report as billed + paid (balance-neutral), all-time and ranged', () => {
+  it('rides the party report with cumulative dues, and drops it once those bills are settled', () => {
     const s = state();
     const args = {
       customers: s.customers, invoices: s.invoices, payments: s.invoicePayments
@@ -188,11 +188,10 @@ describe('cash memos — cash sale without burning a GST number', () => {
     expect(row.totalPaid).toBe(400); // memo #1's CASH-001
     expect(row.balance).toBe(1200); // 1000 (GST) + 200 (memo #2)
 
-    // Ranged (memo window): bills by invoice date, collections by payment
-    // date — memo #1 is billed AND collected inside it.
-    const ranged = buildPartyPaymentRows({ ...args, from: '2026-01-01', to: '2026-01-31' })
-      .find((r) => r.customerId === customerId)!;
-    expect(ranged).toMatchObject({ billCount: 1, totalBilled: 400, totalPaid: 400, balance: 0 });
+    // As of 31-01, the only bill in range is memo #1 and it is fully paid —
+    // a party with nothing left to collect is not reported.
+    const ranged = buildPartyPaymentRows({ ...args, from: '2026-01-01', to: '2026-01-31' });
+    expect(ranged.find((r) => r.customerId === customerId)).toBeUndefined();
   });
 
   it('never enters GSTR-1 — the model filters them and the CSV footer declares them', () => {
@@ -209,7 +208,7 @@ describe('cash memos — cash sale without burning a GST number', () => {
       model.totals.taxable + model.totals.cgst + model.totals.sgst + model.totals.igst
     ).toBeCloseTo(1000, 2);
     expect(model.b2b).toHaveLength(1);
-    expect(model.b2b[0].invoiceNumber).toBe('1-24aacca1234a1z5-25/26');
+    expect(model.b2b[0].invoiceNumber).toBe('1-gst-25/26');
 
     const { content } = buildGstr1Csv(model, {
       businessName: 'Maruti Infotech', gstin: '24ABCDE1234F1Z5',
@@ -254,7 +253,7 @@ describe('cash memos — cash sale without burning a GST number', () => {
     // Memo #2 is unsettled: no receipt section, outstanding 200.00.
     expect(text).not.toContain('CASH-SALE'); // the old auto-settle ref is gone
     expect(text).toContain('200.00');
-    expect(invoiceDocFilename(memo, 'invoice')).toBe('CashMemo-CM-2-24aacca1234a1z5-25-26.pdf');
+    expect(invoiceDocFilename(memo, 'invoice')).toBe('CashMemo-CM-2-gst-25-26.pdf');
 
     // Payment receipts are no longer printed on the invoice paper — the
     // attached stationery has no such annex; collections live in Payments.

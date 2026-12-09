@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { CustomerPicker, firstCustomerId, formatCustomerLabel } from '../components/common/CustomerPicker';
 import { formatINR, roundCurrency, formatDateTimeDMY } from '../utils/calculations';
+import { selectableCustomers } from '../utils/customerStatus';
 import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { Button, Card, CardFooter, Input, Label, PageHeader, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
@@ -12,6 +13,9 @@ export const CustomerPricingView: React.FC = () => {
   const { t } = useT();
   const {
     customers,
+    invoices,
+    invoiceAllocations,
+    customerInventoryMovements,
     products,
     uoms,
     productUnits,
@@ -31,7 +35,8 @@ export const CustomerPricingView: React.FC = () => {
 
   // Default to the first real customer when the stored id is gone
   // (e.g. seed-only 'cust-1' in a live database) so the page never opens empty.
-  const effectiveCustomerId = firstCustomerId(customers, selectedCustomerId);
+  const pickerCustomers = selectableCustomers(customers, customerInventoryMovements, invoiceAllocations, invoices);
+  const effectiveCustomerId = firstCustomerId(pickerCustomers, selectedCustomerId);
   const customer = customers[effectiveCustomerId] || null;
 
   // One row per product × billing unit (usually one row per product).
@@ -142,7 +147,7 @@ export const CustomerPricingView: React.FC = () => {
           <CustomerPicker
             value={effectiveCustomerId}
             onChange={(id) => setSelectedCustomerId(id)}
-            customers={customers}
+            customers={pickerCustomers}
           />
         </div>
         {customer && (

@@ -1,21 +1,14 @@
 // ---------------------------------------------------------------------------
 // Party-wise payment report model (pure over store slices — no store import).
 //
-// One row per ACTIVE customer WITH a collection in the window: how much was
-// billed, how much has been collected, and what is still to settle. Parties
-// with zero payments are omitted. This is the single source for BOTH
-// the Reports screen's party table and the one-PDF party payment report, so
-// the screen and the paper can never disagree.
-//
-// Two semantics, selected by the optional date range:
-// - ALL-TIME (no range): "Total Paid" is clamped per bill, so an overpaid
-//   bill can never cancel another bill's balance, and "Balance" is the true
-//   outstanding the party still owes.
-// - DATE RANGE: bills are counted by invoice_date inside the range and
-//   collections by payment_date inside the range (a payment on an older bill
-//   still counts — it WAS collected in this period). Balance is then the
-//   period net billed − collected, which may legitimately go negative when
-//   old dues were settled inside the window.
+// One row per ACTIVE customer who STILL OWES money. The figures are cumulative
+// "as of" the report's To date (or all-time when no To is set):
+// - Total Billed = every FINALIZED invoice up to that date (net of discount);
+// - Total Paid = every ACTIVE receipt up to that date, clamped per bill;
+// - Balance = what is still to collect (never the month's billed−collected net).
+// The From date is kept in the UI but does not change these cumulative totals.
+// This is the single source for BOTH the Reports screen and the PDF, so the
+// screen and the paper can never disagree.
 // ---------------------------------------------------------------------------
 import { Customer, Invoice, InvoicePayment } from '../types/database';
 import { roundCurrency } from './calculations';
@@ -26,13 +19,13 @@ export interface PartyPaymentRow {
   customerName: string;
   customerNumber: string;
   mobile: string;
-  /** FINALIZED bills of this party. */
+  /** FINALIZED bills of this party up to the as-of date. */
   billCount: number;
-  /** Σ FINALIZED net payable (grand total − discount) — the billed money. */
+  /** Σ net payable of those bills (grand total − discount). */
   totalBilled: number;
-  /** Σ ACTIVE payments on those bills (all-time: clamped per bill). */
+  /** Σ ACTIVE receipts on those bills, clamped per bill. */
   totalPaid: number;
-  /** All-time: what the party still owes. Ranged: billed − collected. */
+  /** Amount still to collect — what the report is for. */
   balance: number;
 }
 
@@ -55,59 +48,44 @@ export function buildPartyPaymentRows(input: {
   customers: Record<string, Customer>;
   invoices: Record<string, Invoice>;
   payments: Record<string, InvoicePayment>;
-  /** When either bound is set, the report switches to ranged semantics. */
+  /** Only `to` bounds the cumulative figures; `from` is informational. */
   from?: string;
   to?: string;
 }): PartyPaymentRow[] {
   const { customers, invoices, payments } = input;
-  const range: DateRange = { from: input.from, to: input.to };
-  const ranged = Boolean(range.from || range.to);
+  const asOf = input.to || '';
 
-  // Payments land on a bill only when the bill is FINALIZED — a DRAFT is not
-  // yet a receivable, mirroring the outstanding math everywhere else.
+  // ACTIVE receipts landing on a bill only when the bill is FINALIZED — a
+  // DRAFT is not yet a receivable, mirroring the outstanding math everywhere.
   const paidByInvoice = new Map<string, number>();
   for (const p of Object.values(payments)) {
     if (p.status !== 'ACTIVE') continue;
+    if (asOf && dayOf(p.payment_date) > asOf) continue;
+    const inv = invoices[p.invoice_id];
+    if (!inv || inv.status !== 'FINALIZED') continue;
     paidByInvoice.set(p.invoice_id, roundCurrency((paidByInvoice.get(p.invoice_id) ?? 0) + p.amount));
-  }
-
-  // Ranged collections: per customer, by the day the money actually came in.
-  const paidByCustomer = new Map<string, number>();
-  if (ranged) {
-    for (const p of Object.values(payments)) {
-      if (p.status !== 'ACTIVE' || !inRange(p.payment_date, range)) continue;
-      const inv = invoices[p.invoice_id];
-      if (!inv || inv.status !== 'FINALIZED') continue;
-      paidByCustomer.set(inv.customer_id, roundCurrency((paidByCustomer.get(inv.customer_id) ?? 0) + p.amount));
-    }
   }
 
   const rows: PartyPaymentRow[] = [];
   for (const cust of Object.values(customers)) {
-    if (!cust.is_active) continue;
+    // Disabled customers still appear here when money is owed — collections
+    // are the one flow that must never forget them.
     let billCount = 0;
     let billed = 0;
     let paid = 0;
-    let balance = 0;
+    let outstanding = 0;
     for (const inv of Object.values(invoices)) {
       if (inv.customer_id !== cust.id || inv.status !== 'FINALIZED') continue;
-      if (ranged && !inRange(inv.invoice_date, range)) continue;
+      if (asOf && dayOf(inv.invoice_date) > asOf) continue;
       billCount++;
       const payable = invoiceNetPayable(inv);
+      const paidHere = Math.min(paidByInvoice.get(inv.id) ?? 0, payable);
       billed = roundCurrency(billed + payable);
-      if (!ranged) {
-        const paidHere = Math.min(paidByInvoice.get(inv.id) ?? 0, payable);
-        paid = roundCurrency(paid + paidHere);
-        balance = roundCurrency(balance + Math.max(0, roundCurrency(payable - paidHere)));
-      }
+      paid = roundCurrency(paid + paidHere);
+      outstanding = roundCurrency(outstanding + Math.max(0, roundCurrency(payable - paidHere)));
     }
-    if (ranged) {
-      paid = paidByCustomer.get(cust.id) ?? 0;
-      balance = roundCurrency(billed - paid);
-    }
-    // Only parties that actually paid inside the selected window are reported.
-    // A party with bills but no collections (or no bills at all) is left out.
-    if (paid <= 0.005) continue;
+    // Only parties who still have money to pay are reported.
+    if (outstanding <= 0.005) continue;
     rows.push({
       customerId: cust.id,
       customerName: cust.customer_name,
@@ -116,7 +94,7 @@ export function buildPartyPaymentRows(input: {
       billCount,
       totalBilled: billed,
       totalPaid: paid,
-      balance
+      balance: outstanding
     });
   }
   return rows.sort((a, b) => a.customerName.localeCompare(b.customerName));

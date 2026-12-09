@@ -1,5 +1,6 @@
 export * from './business.js';
 export * from './customers.js';
+export * from './vendors.js';
 export * from './products.js';
 export * from './customerPricing.js';
 export * from './inventory.js';

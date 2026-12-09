@@ -5,6 +5,7 @@ import { buildInvoiceLedgerModel } from '../../src/utils/invoiceLedger';
 import { PRINT_FONT } from '../../src/utils/pdfDocuments';
 import { invoiceDisplayNumber } from '../../src/utils/invoiceNumber';
 import { formatINR, roundCurrency } from '../../src/utils/calculations';
+import { invoiceNetPayable } from '../../src/utils/invoiceDiscount';
 import type { useAccountingStore as useAccountingStoreType } from '../../src/store/accountingStore';
 
 // Node has no window; the store guards all bridge access, so a bare stub suffices.
@@ -229,7 +230,7 @@ describe('invoice challan ledger documents', () => {
     );
     expect(text).toContain(rsOf(febTotal));
     expect(text).toContain('03/2026 (This Bill)');
-    expect(text).toContain(rsOf(roundCurrency(febTotal + invoice.grand_total)));
+    expect(text).toContain(rsOf(roundCurrency(febTotal + invoiceNetPayable(invoice))));
     // ASCII-only theme: the ≈ glyph never enters the PDF (WinAnsi garbage).
     expect(text).not.toContain('≈');
     expect(invoiceDocFilename(invoice, 'ledger')).toBe(`ChallanLedger-${invoiceDisplayNumber(invoice).replace(/[^a-z0-9-_]+/gi, '-')}.pdf`);

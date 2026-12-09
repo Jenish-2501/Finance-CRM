@@ -1,8 +1,9 @@
 import React, { Fragment, useEffect, useState } from 'react';
 import { useAccountingStore } from '../store/accountingStore';
 import { formatINR, roundCurrency, calculateInvoiceTotals, calculateLineItemFinancials, getFyForDate, getCustomerStateCode, kolkataCalendarDay, formatDateDMY } from '../utils/calculations';
-import { resolveDiscountInput } from '../utils/invoiceDiscount';
+import { resolveDiscountInput, applyInvoiceDiscount } from '../utils/invoiceDiscount';
 import { allocateFirmQuantities, isWeightUnit } from '../utils/firmSplit';
+import { selectableCustomers } from '../utils/customerStatus';
 import {
   CheckCircle,
   AlertCircle,
@@ -56,6 +57,8 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const {
     customers,
     invoices,
+    invoiceAllocations,
+    customerInventoryMovements,
     businessSettings,
     invoiceSeries,
     previewPeriodNetting,
@@ -66,7 +69,10 @@ export const BillingView: React.FC<BillingViewProps> = ({
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>(initialCustomerId);
   // Fall back to the first real customer when the incoming id is gone
   // (e.g. seed-only 'cust-1' in a live database).
-  const effectiveCustomerId = firstCustomerId(customers, selectedCustomerId);
+  const pickerCustomers = selectableCustomers(
+    customers, customerInventoryMovements, invoiceAllocations, invoices
+  );
+  const effectiveCustomerId = firstCustomerId(pickerCustomers, selectedCustomerId);
   const [billingPeriodStart, setBillingPeriodStart] = useState(() => readSavedBillingPeriod().from);
   const [billingPeriodEnd, setBillingPeriodEnd] = useState(() => readSavedBillingPeriod().to);
   useEffect(() => {
@@ -142,16 +148,29 @@ export const BillingView: React.FC<BillingViewProps> = ({
     }),
     otherCharges
   );
+  // Discount is on the pre-GST taxable value; GST is charged on what remains.
   const appliedDiscount = resolveDiscountInput(
     discountInput,
     discountMode,
-    estimatedTotals.grandTotal
+    estimatedTotals.taxableAmount
   );
   const appliedDiscountPercent = appliedDiscount.percent;
   const estimatedDiscountAmount = appliedDiscount.amount;
-  const estimatedNetPayable = roundCurrency(
-    estimatedTotals.grandTotal - estimatedDiscountAmount
+  const discountedTotals = applyInvoiceDiscount(
+    estimatedTotals,
+    appliedDiscountPercent,
+    estimatedDiscountAmount
   );
+  const previewTotals = {
+    ...estimatedTotals,
+    taxableAmount: discountedTotals.taxableAmount,
+    cgst: discountedTotals.cgst,
+    sgst: discountedTotals.sgst,
+    igst: discountedTotals.igst
+  };
+  const estimatedRawPayable = discountedTotals.grandTotal;
+  const estimatedNetPayable = Math.round(estimatedRawPayable);
+  const estimatedRoundAdjustment = roundCurrency(estimatedNetPayable - estimatedRawPayable);
 
   const handleGenerateInvoice = (openPreview = false) => {
     if (isCreating) return; // double-submit guard: one number per click
@@ -377,7 +396,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           <CustomerPicker
             value={effectiveCustomerId}
             onChange={(id) => setSelectedCustomerId(id)}
-            customers={customers}
+            customers={pickerCustomers}
           />
           <div className="text-[11px] font-mono text-muted-foreground mt-1">
             {t('billing.gstStateLine', { gstin: customer?.gst_number || t('common.na'), state: customer?.state ?? '', code: customer ? getCustomerStateCode(customer) : '—' })}
@@ -786,27 +805,27 @@ export const BillingView: React.FC<BillingViewProps> = ({
           )}
           <div className="flex justify-between py-1 border-b border-border">
             <span className="text-muted-foreground">{t('billing.subtotal')}</span>
-            <span className="font-mono font-medium">{formatINR(estimatedTotals.taxableAmount)}</span>
+            <span className="font-mono font-medium">{formatINR(previewTotals.taxableAmount)}</span>
           </div>
 
           {estimatedTotals.cgst > 0 && (
             <div className="flex justify-between py-1 border-b border-border">
               <span className="text-muted-foreground">{t('billing.cgst', { rate: halfGstRate })}</span>
-              <span className="font-mono">{formatINR(estimatedTotals.cgst)}</span>
+              <span className="font-mono">{formatINR(previewTotals.cgst)}</span>
             </div>
           )}
 
           {estimatedTotals.sgst > 0 && (
             <div className="flex justify-between py-1 border-b border-border">
               <span className="text-muted-foreground">{t('billing.sgst', { rate: halfGstRate })}</span>
-              <span className="font-mono">{formatINR(estimatedTotals.sgst)}</span>
+              <span className="font-mono">{formatINR(previewTotals.sgst)}</span>
             </div>
           )}
 
           {estimatedTotals.igst > 0 && (
             <div className="flex justify-between py-1 border-b border-border">
               <span className="text-muted-foreground">{t('billing.igst', { rate: businessSettings.default_gst_rate })}</span>
-              <span className="font-mono">{formatINR(estimatedTotals.igst)}</span>
+              <span className="font-mono">{formatINR(previewTotals.igst)}</span>
             </div>
           )}
 
@@ -822,7 +841,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           </div>
 
           <div className="flex justify-between py-1 border-b border-border">
-            <span className="text-muted-foreground">Discount (% of bill)</span>
+            <span className="text-muted-foreground">Discount (% before GST)</span>
             <Input
               type="number"
               min="0"
@@ -839,7 +858,7 @@ export const BillingView: React.FC<BillingViewProps> = ({
           </div>
 
           <div className="flex justify-between py-1 border-b border-border">
-            <span className="text-muted-foreground">Discount (₹ amount)</span>
+            <span className="text-muted-foreground">Discount (₹ before GST)</span>
             <Input
               type="number"
               min="0"
@@ -859,7 +878,19 @@ export const BillingView: React.FC<BillingViewProps> = ({
             <span className="font-mono">{formatINR(estimatedTotals.grandTotal)}</span>
           </div>
 
-          {appliedDiscountPercent > 0 && (
+          {estimatedRoundAdjustment !== 0 && (
+            <div className="flex justify-between py-1 text-[11px] text-muted-foreground">
+              <span className="flex items-center gap-1">
+                <span className="font-mono font-bold">
+                  {estimatedRoundAdjustment > 0 ? '+' : '−'}
+                </span>
+                Round Off
+              </span>
+              <span className="font-mono">{formatINR(Math.abs(estimatedRoundAdjustment))}</span>
+            </div>
+          )}
+
+          {(appliedDiscountPercent > 0 || estimatedRoundAdjustment !== 0) && (
             <div className="flex justify-between py-2 border-b-2 border-foreground text-sm font-bold text-emerald-800 dark:text-emerald-300">
               <span>Net Payable</span>
               <span className="font-mono">{formatINR(estimatedNetPayable)}</span>

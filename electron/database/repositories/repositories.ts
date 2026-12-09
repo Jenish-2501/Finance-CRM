@@ -11,6 +11,11 @@ function makeRepo(table: string) {
 }
 
 export const CustomerRepository = makeRepo('customers');
+export const VendorRepository = makeRepo('vendors');
+export const VendorPriceRepository = makeRepo('vendor_product_prices');
+export const VendorPriceHistoryRepository = makeRepo('vendor_price_history');
+export const VendorPaymentRepository = makeRepo('vendor_payments');
+export const VendorChallanSeriesRepository = makeRepo('vendor_challan_series');
 export const BusinessSettingsRepository = makeRepo('business_settings');
 export const UomRepository = makeRepo('uoms');
 export const ProductRepository = makeRepo('products');
@@ -34,6 +39,11 @@ export const Repositories = {
   businessSettings: BusinessSettingsRepository,
   uoms: UomRepository,
   customers: CustomerRepository,
+  vendors: VendorRepository,
+  vendorPrices: VendorPriceRepository,
+  vendorPriceHistory: VendorPriceHistoryRepository,
+  vendorPayments: VendorPaymentRepository,
+  vendorChallanSeries: VendorChallanSeriesRepository,
   products: ProductRepository,
   productUnits: ProductUnitRepository,
   productPrices: ProductPriceRepository,

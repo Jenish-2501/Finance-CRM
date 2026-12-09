@@ -44,6 +44,37 @@ const item = (
 });
 
 describe('buildGstr1Model — the GSTR-1 portal entry layout', () => {
+  it('reports taxable and tax net of a pre-GST discount', () => {
+    // ₹1000 taxable @ 5%, 10% concession before GST → ₹900 taxable, ₹45 tax.
+    const discounted: Invoice = {
+      ...inv('i1', '105', '2026-01-05', '24AACCA1234A1Z5', 'Gujarat', '24', {
+        taxable: 900, cgst: 22.5, sgst: 22.5, igst: 0, grand: 945
+      }),
+      original_grand_total: 1050,
+      discount_basis: 'TAXABLE',
+      discount_percent: 10,
+      discount_amount: 100
+    };
+    const items = {
+      a: item('a', 'i1', 5, { taxable: 1000, cgst: 25, sgst: 25, igst: 0 })
+    };
+    const model = buildGstr1Model({ invoices: [discounted], invoiceItems: items });
+    expect(model.b2b[0]).toMatchObject({
+      taxableValue: 900, cgst: 22.5, sgst: 22.5, invoiceValue: 945
+    });
+    expect(model.totals).toMatchObject({ taxable: 900, cgst: 22.5, sgst: 22.5 });
+    expect(model.discountTotal).toBe(100);
+    expect(model.discounts).toMatchObject([{
+      invoiceNumber: '105-gst-26/27',
+      originalTaxable: 1000, percent: 10, discountAmount: 100,
+      taxableAfter: 900, taxAfter: 45
+    }]);
+
+    const csv = buildGstr1Csv(model, { businessName: 'B', gstin: '24X', periodLabel: 'January' });
+    expect(csv.content).toContain('DISCOUNT DETAILS');
+    expect(csv.content).toContain('"105-gst-26/27","05-01-2026","X Traders","24AACCA1234A1Z5","1000.00","10","100.00","900.00","45.00"');
+  });
+
   it('splits a B2B invoice into one row per rate with intra-state halves', () => {
     // One bill, two rates, intra-state (supplier Gujarat 24, buyer Gujarat 24).
     const invoices = [
@@ -60,7 +91,7 @@ describe('buildGstr1Model — the GSTR-1 portal entry layout', () => {
     expect(model.b2b).toHaveLength(2);
     // Rates ascend within the invoice.
     expect(model.b2b[0]).toMatchObject({
-      gstin: '24AACCA1234A1Z5', receiverName: 'X Traders', invoiceNumber: '105-24aacca1234a1z5-26/27',
+      gstin: '24AACCA1234A1Z5', receiverName: 'X Traders', invoiceNumber: '105-gst-26/27',
       invoiceDate: '05-01-2026', invoiceValue: 1710, placeOfSupply: '24-Gujarat',
       rate: 5, taxableValue: 1000, cgst: 25, sgst: 25, igst: 0
     });
@@ -186,8 +217,8 @@ describe('buildGstr1Csv — the file the GST person reads while typing', () => {
       '"GSTIN/UIN of Recipient","Receiver Name","Invoice Number","Invoice Date","Invoice Value","Place of Supply","Reverse Charge","Applicable % of Tax Rate","Invoice Type","HSN","Rate","Taxable Value","Cess Amount","Cgst Amount","Sgst Amount","Igst Amount"'
     );
     // B2B row: rate-wise split of invoice 105, intra-state halves cross-check.
-    expect(content).toContain('"24AACCA1234A1Z5","X Traders","105-24aacca1234a1z5-26/27","05-01-2026","1710.00","24-Gujarat","N","","Regular","S1","5","1000.00","0.00","25.00","25.00","0.00"');
-    expect(content).toContain('"24AACCA1234A1Z5","X Traders","105-24aacca1234a1z5-26/27","05-01-2026","1710.00","24-Gujarat","N","","Regular","S1","12","500.00","0.00","30.00","30.00","0.00"');
+    expect(content).toContain('"24AACCA1234A1Z5","X Traders","105-gst-26/27","05-01-2026","1710.00","24-Gujarat","N","","Regular","S1","5","1000.00","0.00","25.00","25.00","0.00"');
+    expect(content).toContain('"24AACCA1234A1Z5","X Traders","105-gst-26/27","05-01-2026","1710.00","24-Gujarat","N","","Regular","S1","12","500.00","0.00","30.00","30.00","0.00"');
     // B2C section: unregistered party as a rate-wise summary row.
     expect(content).toContain('"B2C RATE-WISE SUMMARY (Table 7 - unregistered parties)"');
     expect(content).toContain('"Place of Supply","Rate","Taxable Value","Cess Amount","Cgst","Sgst","Igst"');

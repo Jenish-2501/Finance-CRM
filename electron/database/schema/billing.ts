@@ -18,7 +18,9 @@ export const invoices = sqliteTable('invoices', {
   otherCharges: real('other_charges').notNull(),
   grandTotal: real('grand_total').notNull(), // ORIGINAL bill (before concession)
   discountPercent: real('discount_percent').notNull().default(0), // v26: whole-bill % concession
-  discountAmount: real('discount_amount').notNull().default(0), // v26: grandTotal × percent / 100
+  discountAmount: real('discount_amount').notNull().default(0), // concession amount (pre-GST from v27)
+  originalGrandTotal: real('original_grand_total').notNull().default(0), // v27: before discount
+  discountBasis: text('discount_basis').notNull().default('GRAND'), // v27: GRAND (legacy) | TAXABLE
   customerSnapshot: text('customer_snapshot').notNull(), // JSON
   businessSnapshot: text('business_snapshot').notNull(), // JSON
   bankSnapshot: text('bank_snapshot').notNull(), // JSON
@@ -49,6 +51,8 @@ export const invoiceItems = sqliteTable('invoice_items', {
   igst: real('igst').notNull(),
   extraCharges: real('extra_charges').notNull(),
   lineTotal: real('line_total').notNull(),
+  /** v28: weighted-average purchase cost frozen at billing time for margins. */
+  costPriceSnapshot: real('cost_price_snapshot'),
   createdAt: text('created_at').notNull(),
 });
 

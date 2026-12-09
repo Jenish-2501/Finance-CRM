@@ -53,6 +53,11 @@ const ALLOWED_STORE_KEYS = new Set([
   'businessSettings',
   'uoms',
   'customers',
+  'vendors',
+  'vendorPrices',
+  'vendorPriceHistory',
+  'vendorPayments',
+  'vendorChallanSeries',
   'products',
   'productUnits',
   'productPrices',
@@ -74,7 +79,7 @@ const ALLOWED_STORE_KEYS = new Set([
 export function assertPersistPayload(payload: unknown): asserts payload is Record<string, unknown[]> {
   if (!isRecord(payload)) throw new Error('VALIDATION_FAILED:payload must be an object');
   const keys = Object.keys(payload);
-  if (keys.length === 0 || keys.length > 19) throw new Error('VALIDATION_FAILED:payload shape invalid');
+  if (keys.length === 0 || keys.length > 24) throw new Error('VALIDATION_FAILED:payload shape invalid');
   for (const k of keys) {
     if (!ALLOWED_STORE_KEYS.has(k)) throw new Error(`VALIDATION_FAILED:unknown entity ${k}`);
     const arr = (payload as Record<string, unknown>)[k];

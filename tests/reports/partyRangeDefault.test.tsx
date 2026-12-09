@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { render } from '@testing-library/react';
+import { render, fireEvent } from '@testing-library/react';
 import { ReportsView } from '../../src/views/ReportsView';
 import { LanguageProvider } from '../../src/i18n';
 import { kolkataCalendarDay } from '../../src/utils/calculations';
@@ -26,5 +26,24 @@ describe('party payment report default date range', () => {
     const [year, month] = ym.split('-');
     expect(from.value).toBe(`01-${month}-${year}`);
     expect(to.value).toBe(expectedEnd.split('-').reverse().join('-'));
+  });
+
+  it('lets the user pick a date from the calendar instead of typing it', () => {
+    const { container } = render(
+      <LanguageProvider>
+        <ReportsView />
+      </LanguageProvider>
+    );
+    const from = container.querySelector<HTMLInputElement>('input[aria-label="Report from date"]')!;
+    const picker = container.querySelector<HTMLButtonElement>('button[aria-label="Choose Report from date"]')!;
+    fireEvent.click(picker);
+
+    const [, month, year] = from.value.split('-');
+    const day = container.querySelector<HTMLButtonElement>(`button[aria-label="15-${month}-${year}"]`)!;
+    expect(day).toBeTruthy();
+    fireEvent.click(day);
+
+    const updated = container.querySelector<HTMLInputElement>('input[aria-label="Report from date"]')!;
+    expect(updated.value).toBe(`15-${month}-${year}`);
   });
 });

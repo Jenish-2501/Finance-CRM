@@ -6,6 +6,7 @@ import { Sidebar, NavigationTab } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { DashboardView } from './views/DashboardView';
 import { CustomersView } from './views/CustomersView';
+import { VendorsView } from './views/VendorsView';
 import { ProductsView } from './views/ProductsView';
 import { CompanyInventoryView } from './views/CompanyInventoryView';
 import { CustomerInventoryView } from './views/CustomerInventoryView';
@@ -30,7 +31,7 @@ const AUTH_SESSION_KEY = 'acculedger-auth';
 
 // Counter-staff workspace tabs: challan entry (Customer Inventory), product
 // catalog and customer master data. Must mirror Sidebar's COUNTER_ALLOWED_TABS.
-const COUNTER_ALLOWED_TABS: NavigationTab[] = ['customer-inventory', 'products', 'customers'];
+const COUNTER_ALLOWED_TABS: NavigationTab[] = ['customer-inventory', 'products', 'customers', 'vendors'];
 
 export default function App() {
   const [authRole, setAuthRole] = useState<'super' | 'counter' | null>(() => {
@@ -166,6 +167,8 @@ export default function App() {
                 onOpenInvoice={passCrossNav ? handleOpenInvoicePreview : undefined}
               />
             )}
+
+            {activeTab === 'vendors' && <VendorsView />}
 
             {activeTab === 'products' && <ProductsView />}
 

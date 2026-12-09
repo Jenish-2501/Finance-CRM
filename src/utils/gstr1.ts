@@ -20,6 +20,7 @@ import { Invoice, InvoiceItem } from '../types/database';
 import { roundCurrency } from './calculations';
 import { inRange } from './partyPayments';
 import { invoiceDisplayNumber } from './invoiceNumber';
+import { invoiceDiscountFactor, invoiceDiscountAmount } from './invoiceDiscount';
 
 export interface Gstr1B2bRow {
   gstin: string;
@@ -66,10 +67,25 @@ export interface Gstr1HsnRow {
   cess: number;
 }
 
+/** Informational pre-GST concession detail for the accountant (not a portal table). */
+export interface Gstr1DiscountRow {
+  invoiceNumber: string;
+  invoiceDate: string;
+  customerName: string;
+  gstin: string;
+  originalTaxable: number;
+  percent: number;
+  discountAmount: number;
+  taxableAfter: number;
+  taxAfter: number;
+}
+
 export interface Gstr1Model {
   b2b: Gstr1B2bRow[];
   b2c: Gstr1B2cRow[];
   hsn: Gstr1HsnRow[];
+  discounts: Gstr1DiscountRow[];
+  discountTotal: number;
   totals: { invoiceCount: number; taxable: number; cgst: number; sgst: number; igst: number };
 }
 
@@ -109,6 +125,10 @@ export function buildGstr1Model(input: {
   const hsnByKey = new Map<string, { row: Gstr1HsnRow; names: Set<string> }>();
 
   for (const inv of included) {
+    // v27: the invoice-level discount was taken before GST. Scale the frozen
+    // line values by the same factor so the portal's taxable/tax columns match
+    // the discounted invoice (and the KPI totals).
+    const discountFactor = invoiceDiscountFactor(inv);
     const invItems = Object.values(input.invoiceItems).filter((it) => it.invoice_id === inv.id);
     // Rate + HSN split of this invoice's items — exactly how the portal takes
     // entry when one bill carries lines at different rates, or two HSNs that
@@ -122,10 +142,10 @@ export function buildGstr1Model(input: {
       const bucket = byRateHsn.get(key) ?? {
         hsn: itemHsn, rate: item.gst_rate, taxable: 0, cgst: 0, sgst: 0, igst: 0
       };
-      bucket.taxable = roundCurrency(bucket.taxable + item.taxable_amount);
-      bucket.cgst = roundCurrency(bucket.cgst + item.cgst);
-      bucket.sgst = roundCurrency(bucket.sgst + item.sgst);
-      bucket.igst = roundCurrency(bucket.igst + item.igst);
+      bucket.taxable = roundCurrency(bucket.taxable + item.taxable_amount * discountFactor);
+      bucket.cgst = roundCurrency(bucket.cgst + item.cgst * discountFactor);
+      bucket.sgst = roundCurrency(bucket.sgst + item.sgst * discountFactor);
+      bucket.igst = roundCurrency(bucket.igst + item.igst * discountFactor);
       byRateHsn.set(key, bucket);
 
       // HSN-wise summary (Table 12): HSN × rate × UQC across B2B and B2C.
@@ -139,10 +159,10 @@ export function buildGstr1Model(input: {
         names: new Set<string>()
       };
       hsnBucket.row.quantity = roundCurrency(hsnBucket.row.quantity + item.quantity);
-      hsnBucket.row.taxableValue = roundCurrency(hsnBucket.row.taxableValue + item.taxable_amount);
-      hsnBucket.row.cgst = roundCurrency(hsnBucket.row.cgst + item.cgst);
-      hsnBucket.row.sgst = roundCurrency(hsnBucket.row.sgst + item.sgst);
-      hsnBucket.row.igst = roundCurrency(hsnBucket.row.igst + item.igst);
+      hsnBucket.row.taxableValue = roundCurrency(hsnBucket.row.taxableValue + item.taxable_amount * discountFactor);
+      hsnBucket.row.cgst = roundCurrency(hsnBucket.row.cgst + item.cgst * discountFactor);
+      hsnBucket.row.sgst = roundCurrency(hsnBucket.row.sgst + item.sgst * discountFactor);
+      hsnBucket.row.igst = roundCurrency(hsnBucket.row.igst + item.igst * discountFactor);
       const name = (item.product_name_snapshot || '').trim();
       if (name) hsnBucket.names.add(name);
       hsnByKey.set(hsnKey, hsnBucket);
@@ -205,7 +225,26 @@ export function buildGstr1Model(input: {
       (a, b) => a.hsn.localeCompare(b.hsn) || a.rate - b.rate || a.uqc.localeCompare(b.uqc)
     );
 
-  return { b2b, b2c, hsn, totals };
+  const discounts: Gstr1DiscountRow[] = included
+    .filter((i) => i.discount_basis === 'TAXABLE' && invoiceDiscountAmount(i) > 0)
+    .sort((a, b) => dayOf(a.invoice_date).localeCompare(dayOf(b.invoice_date)))
+    .map((i) => {
+      const concession = invoiceDiscountAmount(i);
+      return {
+        invoiceNumber: invoiceDisplayNumber(i),
+        invoiceDate: gstr1DateDmy(i.invoice_date),
+        customerName: i.customer_snapshot.customer_name || '',
+        gstin: (i.customer_snapshot.gst_number || '').trim(),
+        originalTaxable: roundCurrency(i.taxable_amount + concession),
+        percent: i.discount_percent ?? 0,
+        discountAmount: concession,
+        taxableAfter: roundCurrency(i.taxable_amount),
+        taxAfter: roundCurrency(i.cgst + i.sgst + i.igst)
+      };
+    });
+  const discountTotal = roundCurrency(discounts.reduce((s, d) => s + d.discountAmount, 0));
+
+  return { b2b, b2c, hsn, discounts, discountTotal, totals };
 }
 
 // --- CSV --------------------------------------------------------------------
@@ -299,6 +338,30 @@ export function buildGstr1Csv(
       money(r.sgst),
       money(r.cess)
     ]));
+  }
+
+  // Informational block for the CA: concessions are before GST and are not a
+  // GSTR-1 table, but the accountant needs the figures behind the net values.
+  if (model.discounts.length > 0) {
+    lines.push('');
+    lines.push(
+      csvField(
+        `DISCOUNT DETAILS - NOT A GSTR-1 TABLE (pre-GST concessions, Rs. ${money(model.discountTotal)} total)`
+      )
+    );
+    lines.push(
+      csvLine([
+        'Invoice Number', 'Invoice Date', 'Party', 'GSTIN', 'Original Taxable', 'Discount %',
+        'Discount Amount', 'Taxable After Discount', 'GST After Discount'
+      ])
+    );
+    for (const d of model.discounts) {
+      lines.push(csvLine([
+        d.invoiceNumber, d.invoiceDate, d.customerName, d.gstin,
+        money(d.originalTaxable), String(d.percent), money(d.discountAmount),
+        money(d.taxableAfter), money(d.taxAfter)
+      ]));
+    }
   }
 
   // Informational footer: cash sales exist OUTSIDE the return on purpose.

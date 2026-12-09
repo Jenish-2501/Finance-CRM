@@ -88,6 +88,70 @@ export interface Customer {
   updated_at: string;
 }
 
+export interface Vendor {
+  id: string;
+  vendor_name: string;
+  vendor_number: string; // searchable short code, unique (e.g. V-1001)
+  gst_number?: string | null;
+  pan?: string | null;
+  mobile: string;
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  postal_code: string;
+  bank_details?: {
+    bank_name?: string;
+    account_number?: string;
+    ifsc?: string;
+  };
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VendorProductPrice {
+  id: string;
+  vendor_id: string;
+  product_id: string;
+  unit_id: string;
+  price: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VendorPriceHistory {
+  id: string;
+  vendor_id: string;
+  product_id: string;
+  unit_id: string;
+  old_price: number | null;
+  new_price: number | null;
+  changed_at: string;
+  changed_by: string;
+}
+
+export interface VendorPayment {
+  id: string;
+  vendor_id: string;
+  payment_date: string;
+  amount: number;
+  payment_method: string;
+  reference_number: string;
+  notes: string;
+  status: 'ACTIVE' | 'CANCELLED';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VendorChallanSeries {
+  id: string;
+  vendor_id: string;
+  next_number: number;
+  start_number: number;
+  created_at: string;
+}
+
 export interface Product {
   id: string;
   product_name: string;
@@ -153,6 +217,11 @@ export interface StockReceipt {
   receipt_date: string;
   supplier_name: string;
   reference_number: string;
+  /** v28: vendor purchase challan (source='VENDOR') or legacy manual receipt. */
+  vendor_id?: string | null;
+  challan_number?: string | null;
+  challan_date?: string | null;
+  source?: 'MANUAL' | 'VENDOR';
   notes: string;
   status: 'RECEIVED' | 'CANCELLED';
   created_at: string;
@@ -306,8 +375,12 @@ export interface Invoice {
   grand_total: number;
   /** Invoice-level concession as a percentage of grand_total (0 = none). */
   discount_percent?: number;
-  /** Concession amount = grand_total × discount_percent / 100. */
+  /** Concession amount. From v27 it is taken on the pre-GST taxable amount. */
   discount_amount?: number;
+  /** Total before the discount (v27); printed on the invoice for comparison. */
+  original_grand_total?: number;
+  /** 'TAXABLE' = discount before GST (v27+); 'GRAND' = legacy v26 behaviour. */
+  discount_basis?: 'TAXABLE' | 'GRAND';
   customer_snapshot: InvoiceCustomerSnapshot;
   business_snapshot: InvoiceBusinessSnapshot;
   bank_snapshot: InvoiceBankSnapshot;
@@ -334,6 +407,8 @@ export interface InvoiceItem {
   igst: number;
   extra_charges: number;
   line_total: number;
+  /** v28: weighted-average purchase cost frozen at billing time. */
+  cost_price_snapshot?: number | null;
   created_at: string;
 }
 

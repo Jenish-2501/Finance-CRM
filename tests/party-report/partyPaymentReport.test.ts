@@ -115,10 +115,8 @@ describe('buildPartyPaymentRows — the party-wise payment model', () => {
     expect(alphaRow.totalPaid).toBe(400);
     expect(alphaRow.balance).toBe(600);
 
-    const betaRow = rows.find((r) => r.customerId === beta)!;
-    expect(betaRow.billCount).toBe(1);
-    expect(betaRow.totalPaid).toBe(betaRow.totalBilled); // settled in full
-    expect(betaRow.balance).toBe(0);
+    // Beta is fully settled — nothing left to collect, so no row.
+    expect(rows.find((r) => r.customerId === beta)).toBeUndefined();
 
     // A party with no bills and no payments is not reported at all.
     expect(rows.find((r) => r.customerId === delta)).toBeUndefined();
@@ -129,35 +127,28 @@ describe('buildPartyPaymentRows — the party-wise payment model', () => {
     const rows = buildPartyPaymentRows({ customers: s.customers, invoices: s.invoices, payments: s.invoicePayments });
     const names = rows.map((r) => r.customerName);
     expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)));
-    const iAlpha = names.indexOf('Alpha Traders');
-    const iBeta = names.indexOf('Beta Corp');
-    expect(iAlpha).toBeGreaterThanOrEqual(0);
-    expect(iBeta).toBeGreaterThan(iAlpha); // Alpha < Beta alphabetically, adjacently placed
+    expect(names).toContain('Alpha Traders');
   });
 
-  it('date range: bills count by invoice date, collections by payment date', () => {
+  it('as-of To date: cumulative billed/collected and only remaining dues', () => {
     const s = state();
     const args = { customers: s.customers, invoices: s.invoices, payments: s.invoicePayments };
-    // Alpha's single bill — its invoice_date pins the bill-day range.
-    const billDay = Object.values(s.invoices).find((i) => i.customer_id === alpha)!.invoice_date.slice(0, 10);
 
-    // Range covering the bill day only: billed 1000, the April payment is
-    // outside → nothing collected yet in this window.
-    const billRange = buildPartyPaymentRows({ ...args, from: billDay, to: billDay });
-    // No collections in this window → the party is not reported.
-    expect(billRange.find((r) => r.customerId === alpha)).toBeUndefined();
+    // Before the bill existed there is nothing to collect.
+    const early = buildPartyPaymentRows({ ...args, to: '2026-03-31' });
+    expect(early.find((r) => r.customerId === alpha)).toBeUndefined();
 
-    // Range covering the payment month only: the bill is outside the window,
-    // but the money WAS collected in it — balance is the period net (negative).
-    const payRange = buildPartyPaymentRows({ ...args, from: '2026-04-01', to: '2026-04-30' });
-    expect(payRange.find((r) => r.customerId === alpha)).toMatchObject({
-      billCount: 0, totalBilled: 0, totalPaid: 400, balance: -400
+    // As of a date covering both the bill and its ₹400 receipt: cumulative
+    // billed 1000, collected 400, still due 600 (not the month's net).
+    const asOf = buildPartyPaymentRows({ ...args, from: '2026-01-01', to: '2099-12-31' });
+    expect(asOf.find((r) => r.customerId === alpha)).toMatchObject({
+      billCount: 1, totalBilled: 1000, totalPaid: 400, balance: 600
     });
 
-    // Bounds are inclusive on both ends.
-    const inclusive = buildPartyPaymentRows({ ...args, from: '2026-04-01', to: '2099-12-31' });
-    expect(inclusive.find((r) => r.customerId === alpha)).toMatchObject({
-      billCount: 1, totalBilled: 1000, totalPaid: 400
+    // From is informational — a future From does not change the totals.
+    const futureFrom = buildPartyPaymentRows({ ...args, from: '2099-01-01', to: '2099-12-31' });
+    expect(futureFrom.find((r) => r.customerId === alpha)).toMatchObject({
+      billCount: 1, totalBilled: 1000, totalPaid: 400, balance: 600
     });
   });
 });
@@ -207,13 +198,24 @@ describe('buildPartyPaymentRows — pure edge cases (crafted slices)', () => {
     expect(rows[0]).toMatchObject({ billCount: 2, totalBilled: 1500, totalPaid: 1000, balance: 500 });
   });
 
-  it('parties with no collections are left out of the report', () => {
+  it('excludes a fully settled party with no collection in the range', () => {
+    const rows = buildPartyPaymentRows({
+      customers: { c1: cust('c1', 'Settled Ltd') },
+      invoices: { a: inv('a', 'c1', 1000, 'FINALIZED') },
+      payments: { p1: pay('p1', 'a', 1000) },
+      from: '2026-03-01', to: '2026-04-30'
+    });
+    expect(rows).toEqual([]);
+  });
+
+  it('keeps a disabled party in the report while it still owes money', () => {
     const rows = buildPartyPaymentRows({
       customers: { c1: cust('c1', 'Active Traders'), c2: cust('c2', 'Retired Traders', false) },
       invoices: { a: inv('a', 'c2', 800, 'FINALIZED') },
       payments: {}
     });
-    expect(rows).toEqual([]);
+    expect(rows.map((r) => r.customerName)).toEqual(['Retired Traders']);
+    expect(rows[0].balance).toBe(800);
   });
 });
 

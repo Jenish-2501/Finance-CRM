@@ -7,12 +7,16 @@ import {
   computeDiscountAmount,
   invoiceDiscountAmount,
   invoiceNetPayable,
+  invoiceRawPayable,
+  invoiceRoundOff,
+  applyInvoiceDiscount,
   normalizeDiscountPercent,
   resolveDiscountInput,
   percentFromAmount,
   clampDiscountAmount
 } from '../../src/utils/invoiceDiscount';
 import { buildPartyPaymentRows } from '../../src/utils/partyPayments';
+import { roundCurrency } from '../../src/utils/calculations';
 
 async function loadStore() {
   return (await import('../../src/store/accountingStore')).useAccountingStore;
@@ -61,6 +65,30 @@ describe('invoice discount helpers', () => {
     expect(computeDiscountAmount(200, -1)).toBe(0);
   });
 
+  it('takes the discount before GST and taxes the reduced amount', () => {
+    const result = applyInvoiceDiscount({
+      taxableAmount: 1000, cgst: 25, sgst: 25, igst: 0, otherCharges: 0, grandTotal: 1050
+    }, 10);
+    expect(result.discountAmount).toBe(100);
+    expect(result.taxableAmount).toBe(900);
+    expect(result.cgst).toBe(22.5);
+    expect(result.sgst).toBe(22.5);
+    expect(result.grandTotal).toBe(945);
+  });
+
+  it('rounds the payable to whole rupees and reports the signed adjustment', () => {
+    const up = base({ grand_total: 100.6 });
+    expect(invoiceRawPayable(up)).toBe(100.6);
+    expect(invoiceNetPayable(up)).toBe(101);
+    expect(invoiceRoundOff(up)).toEqual({ amount: 101, adjustment: 0.4, direction: '+' });
+
+    const down = base({ grand_total: 100.4 });
+    expect(invoiceNetPayable(down)).toBe(100);
+    expect(invoiceRoundOff(down)).toEqual({ amount: 100, adjustment: 0.4, direction: '-' });
+
+    expect(invoiceRoundOff(base({ grand_total: 100 })).direction).toBeNull();
+  });
+
   it('converts between rupees and percent from whichever field was edited', () => {
     expect(resolveDiscountInput(10, 'amount', 100)).toEqual({ percent: 10, amount: 10 });
     expect(resolveDiscountInput(10, 'percent', 100)).toEqual({ percent: 10, amount: 10 });
@@ -94,10 +122,15 @@ describe('discount on the money path', () => {
 
     api = (await loadStore()).getState();
     const invoice = api.invoices[created.invoiceId!];
-    const expectedAmount = Math.round(invoice.grand_total * 10) / 100;
+    const originalTaxable = roundCurrency(invoice.taxable_amount + (invoice.discount_amount ?? 0));
+    expect(invoice.discount_basis).toBe('TAXABLE');
+    expect(invoice.original_grand_total).toBeGreaterThan(invoice.grand_total);
     expect(invoice.discount_percent).toBe(10);
-    expect(invoice.discount_amount).toBeCloseTo(expectedAmount, 2);
-    expect(invoiceNetPayable(invoice)).toBeCloseTo(invoice.grand_total - expectedAmount, 2);
+    // The concession is taken on the PRE-GST taxable amount, and GST is
+    // recalculated on what remains — so grand_total is already net of it.
+    expect(invoice.discount_amount).toBeCloseTo(originalTaxable * 0.1, 2);
+    expect(invoice.taxable_amount).toBeCloseTo(originalTaxable - (invoice.discount_amount ?? 0), 2);
+    expect(invoiceNetPayable(invoice)).toBe(Math.round(invoice.grand_total));
 
     // Outstanding and the customer ledger both follow the discounted payable.
     expect(api.getInvoiceOutstanding(invoice.id).outstanding).toBeCloseTo(invoiceNetPayable(invoice), 2);
@@ -141,16 +174,18 @@ describe('discount on the money path', () => {
     });
     api = (await loadStore()).getState();
     const invoice = api.invoices[created.invoiceId!];
+    const originalTaxable = roundCurrency(invoice.taxable_amount + (invoice.discount_amount ?? 0));
     expect(invoice.discount_amount).toBe(10);
-    expect(invoice.discount_percent).toBeCloseTo((10 / invoice.grand_total) * 100, 2);
-    expect(api.getInvoiceOutstanding(invoice.id).outstanding).toBeCloseTo(invoice.grand_total - 10, 2);
+    expect(invoice.discount_percent).toBeCloseTo((10 / originalTaxable) * 100, 2);
+    expect(api.getInvoiceOutstanding(invoice.id).outstanding).toBeCloseTo(invoiceNetPayable(invoice), 2);
 
     const edited = api.updateInvoice(invoice.id, { discountAmount: 5 });
     expect(edited.success).toBe(true);
     api = (await loadStore()).getState();
     const updated = api.invoices[invoice.id];
+    const updatedBase = roundCurrency(updated.taxable_amount + (updated.discount_amount ?? 0));
     expect(updated.discount_amount).toBe(5);
-    expect(updated.discount_percent).toBeCloseTo((5 / updated.grand_total) * 100, 2);
+    expect(updated.discount_percent).toBeCloseTo((5 / updatedBase) * 100, 2);
   });
 
   it('lets the discount be edited on an existing invoice', async () => {
@@ -178,7 +213,8 @@ describe('discount on the money path', () => {
     api = (await loadStore()).getState();
     const invoice = api.invoices[created.invoiceId!];
     expect(invoice.discount_percent).toBe(25);
-    expect(invoice.discount_amount).toBeCloseTo(invoice.grand_total * 0.25, 2);
+    const editBase = roundCurrency(invoice.taxable_amount + (invoice.discount_amount ?? 0));
+    expect(invoice.discount_amount).toBeCloseTo(editBase * 0.25, 2);
     expect(api.getInvoiceOutstanding(invoice.id).outstanding).toBeCloseTo(invoiceNetPayable(invoice), 2);
   });
 });

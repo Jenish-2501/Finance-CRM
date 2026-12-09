@@ -7,10 +7,41 @@ import { buildPartyPaymentReportPdf, docToBase64 } from '../utils/pdfDocuments';
 import { printPdfDocument } from '../utils/printDocument';
 import { buildPartyPaymentRows, inRange } from '../utils/partyPayments';
 import { buildGstr1Model, buildGstr1Csv } from '../utils/gstr1';
+import { invoiceDiscountAmount } from '../utils/invoiceDiscount';
+import { buildVendorReportRows } from '../utils/vendorReport';
+import { buildProfitabilityModel } from '../utils/profitability';
 import { useT } from '../i18n';
 
 /** '2026-01-31' → '31-01-2026'; empty shows an ellipsis for partial ranges. */
 const dmy = (day: string): string => formatDateDMY(day) || '…';
+
+/** Shared little date-range bar. Defined at module level so typing/picking a
+ *  date does not unmount (and blur) the field on every parent re-render. */
+const RangeBar: React.FC<{
+  from: string; to: string;
+  setFrom: (v: string) => void; setTo: (v: string) => void;
+  fromLabel: string; toLabel: string; clearLabel: string; allLabel: string;
+}> = ({ from, to, setFrom, setTo, fromLabel, toLabel, clearLabel, allLabel }) => (
+  <div className="no-print flex flex-wrap items-end gap-3 p-3 bg-muted border border-input rounded-lg">
+    <div>
+      <Label className="mb-1">{fromLabel}</Label>
+      <DateInput value={from} onChange={setFrom} className="w-40 font-mono" ariaLabel="Report from date" />
+    </div>
+    <div>
+      <Label className="mb-1">{toLabel}</Label>
+      <DateInput value={to} onChange={setTo} className="w-40 font-mono" ariaLabel="Report to date" />
+    </div>
+    {(from || to) && (
+      <Button variant="secondary" size="sm" onClick={() => { setFrom(''); setTo(''); }}>
+        <X className="w-3.5 h-3.5" />
+        <span>{clearLabel}</span>
+      </Button>
+    )}
+    <div className="text-[11px] font-mono text-muted-foreground pb-2.5">
+      {(from || to) ? `${dmy(from)} → ${dmy(to)}` : allLabel}
+    </div>
+  </div>
+);
 
 /** Current month's first and last calendar day (Kolkata day, like billing). */
 const currentMonthRange = (): { from: string; to: string } => {
@@ -47,10 +78,18 @@ export const ReportsView: React.FC = () => {
     invoiceItems,
     invoicePayments,
     customers,
-    businessSettings
+    businessSettings,
+    vendors,
+    stockReceipts,
+    stockReceiptItems,
+    vendorPayments
   } = useAccountingStore();
 
-  const [activeReport, setActiveReport] = useState<'partyPayments' | 'gst'>('partyPayments');
+  const [activeReport, setActiveReport] = useState<'partyPayments' | 'gst' | 'vendors' | 'profit'>('partyPayments');
+  const [vendorFrom, setVendorFrom] = useState(() => currentMonthRange().from);
+  const [vendorTo, setVendorTo] = useState(() => currentMonthRange().to);
+  const [profitFrom, setProfitFrom] = useState(() => currentMonthRange().from);
+  const [profitTo, setProfitTo] = useState(() => currentMonthRange().to);
   // Party payments opens on the current month by default; "Clear range"
   // still switches it back to all-time.
   const [partyFrom, setPartyFrom] = useState(() => currentMonthRange().from);
@@ -123,6 +162,11 @@ export const ReportsView: React.FC = () => {
   // return. Shown as an info count so the GST numbers stay GST-only.
   const cashMemos = gstInvoices.filter((i) => i.document_type === 'CASH_MEMO');
   const cashMemoTotal = roundCurrency(cashMemos.reduce((s, i) => s + i.grand_total, 0));
+  const gstDiscountTotal = roundCurrency(
+    gstInvoices
+      .filter((i) => i.document_type !== 'CASH_MEMO')
+      .reduce((s, i) => s + invoiceDiscountAmount(i), 0)
+  );
   const gstPeriodLabel = gstRanged ? `${dmy(gstFrom)} to ${dmy(gstTo)}` : '';
   const b2bSums = sumGstr1(gstr1.b2b);
   const b2cSums = sumGstr1(gstr1.b2c);
@@ -151,32 +195,20 @@ export const ReportsView: React.FC = () => {
   };
 
   const totalTaxCollected = roundCurrency(gstr1.totals.cgst + gstr1.totals.sgst + gstr1.totals.igst);
+  const vendorRows = buildVendorReportRows({
+    vendors, stockReceipts, stockReceiptItems, vendorPayments, to: vendorTo || undefined
+  });
+  const profitability = buildProfitabilityModel({
+    invoices, invoiceItems, invoicePayments, vendorPayments, customers,
+    from: profitFrom || undefined, to: profitTo || undefined
+  });
 
-  // Shared little date-range bar (own state per report).
-  const RangeBar: React.FC<{
-    from: string; to: string;
-    setFrom: (v: string) => void; setTo: (v: string) => void;
-  }> = ({ from, to, setFrom, setTo }) => (
-    <div className="no-print flex flex-wrap items-end gap-3 p-3 bg-muted border border-input rounded-lg">
-      <div>
-        <Label className="mb-1">{t('reports.rangeFrom')}</Label>
-        <DateInput value={from} onChange={setFrom} className="w-40 font-mono" ariaLabel="Report from date" />
-      </div>
-      <div>
-        <Label className="mb-1">{t('reports.rangeTo')}</Label>
-        <DateInput value={to} onChange={setTo} className="w-40 font-mono" ariaLabel="Report to date" />
-      </div>
-      {(from || to) && (
-        <Button variant="secondary" size="sm" onClick={() => { setFrom(''); setTo(''); }}>
-          <X className="w-3.5 h-3.5" />
-          <span>{t('reports.rangeClear')}</span>
-        </Button>
-      )}
-      <div className="text-[11px] font-mono text-muted-foreground pb-2.5">
-        {(from || to) ? `${dmy(from)} → ${dmy(to)}` : t('reports.rangeAll')}
-      </div>
-    </div>
-  );
+  const rangeLabels = {
+    fromLabel: t('reports.rangeFrom'),
+    toLabel: t('reports.rangeTo'),
+    clearLabel: t('reports.rangeClear'),
+    allLabel: t('reports.rangeAll')
+  };
 
   return (
     <div className="space-y-6">
@@ -212,17 +244,19 @@ export const ReportsView: React.FC = () => {
       <Tabs
         ariaLabel={t('reports.tabsLabel')}
         activeId={activeReport}
-        onSelect={(id) => setActiveReport(id as 'partyPayments' | 'gst')}
+        onSelect={(id) => setActiveReport(id as 'partyPayments' | 'gst' | 'vendors' | 'profit')}
         tabs={[
           { id: 'partyPayments', label: t('reports.tabPartyPayments') },
           { id: 'gst', label: t('reports.tabGst') },
+          { id: 'vendors', label: 'Vendor Report' },
+          { id: 'profit', label: 'Net Income / Margin' },
         ]}
       />
 
       {/* Report 1: Party Payment Report — every active party's collections */}
       {activeReport === 'partyPayments' && (
         <>
-          <RangeBar from={partyFrom} to={partyTo} setFrom={setPartyFrom} setTo={setPartyTo} />
+          <RangeBar from={partyFrom} to={partyTo} setFrom={setPartyFrom} setTo={setPartyTo} {...rangeLabels} />
 
           <TableShell>
             <CardHeader>
@@ -283,7 +317,7 @@ export const ReportsView: React.FC = () => {
       {/* Report 2: GST / GSTR-1 */}
       {activeReport === 'gst' && (
         <div className="space-y-6">
-          <RangeBar from={gstFrom} to={gstTo} setFrom={setGstFrom} setTo={setGstTo} />
+          <RangeBar from={gstFrom} to={gstTo} setFrom={setGstFrom} setTo={setGstTo} {...rangeLabels} />
 
           <div className="grid grid-cols-4 gap-4">
             <KpiCard label={t('reports.kpiTaxable')} value={formatINR(gstr1.totals.taxable)} />
@@ -296,6 +330,54 @@ export const ReportsView: React.FC = () => {
               valueClassName="text-sky-800 dark:text-sky-300"
             />
           </div>
+
+          {gstDiscountTotal > 0 && (
+            <div className="text-[11px] font-mono text-amber-800 dark:text-amber-300">
+              Concession applied before GST in this range: {formatINR(gstDiscountTotal)}
+              {' '}— the taxable and tax columns above are net of it.
+            </div>
+          )}
+
+          {gstr1.discounts.length > 0 && (
+            <TableShell>
+              <div className="p-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Discount details (pre-GST — for your CA; not a GSTR-1 table)
+              </div>
+              <div className="overflow-x-auto">
+                <Table className="text-left border-collapse">
+                  <THead>
+                    <TR className="hover:bg-transparent">
+                      <TH scope="col">Invoice No.</TH>
+                      <TH scope="col">Date</TH>
+                      <TH scope="col">Party</TH>
+                      <TH scope="col" className="text-right">Original Taxable</TH>
+                      <TH scope="col" className="text-right">Discount %</TH>
+                      <TH scope="col" className="text-right">Discount Amount</TH>
+                      <TH scope="col" className="text-right">Taxable After</TH>
+                      <TH scope="col" className="text-right">GST After</TH>
+                    </TR>
+                  </THead>
+                  <TBody>
+                    {gstr1.discounts.map((d, index) => (
+                      <TR key={`${d.invoiceNumber}-${index}`}>
+                        <TD className="font-mono font-semibold">{d.invoiceNumber}</TD>
+                        <TD className="font-mono text-[11px] text-muted-foreground">{d.invoiceDate}</TD>
+                        <TD>
+                          {d.customerName}
+                          {d.gstin && <span className="block text-[10px] font-mono text-muted-foreground">GSTIN: {d.gstin}</span>}
+                        </TD>
+                        <TD className="text-right font-mono">{formatINR(d.originalTaxable)}</TD>
+                        <TD className="text-right font-mono">{d.percent}%</TD>
+                        <TD className="text-right font-mono text-amber-800 dark:text-amber-300">− {formatINR(d.discountAmount)}</TD>
+                        <TD className="text-right font-mono">{formatINR(d.taxableAfter)}</TD>
+                        <TD className="text-right font-mono">{formatINR(d.taxAfter)}</TD>
+                      </TR>
+                    ))}
+                  </TBody>
+                </Table>
+              </div>
+            </TableShell>
+          )}
 
           {/* B2B — Table 4: one row per invoice and rate. Every column the
               CSV carries, so the client reads the return without opening it. */}
@@ -511,6 +593,126 @@ export const ReportsView: React.FC = () => {
               {t('reports.taxNote', { rate: businessSettings.default_gst_rate, half: businessSettings.default_gst_rate / 2 })}
             </div>
           </Well>
+        </div>
+      )}
+
+      {/* Vendor Report — cumulative purchases, payments and dues */}
+      {activeReport === 'vendors' && (
+        <div className="space-y-4">
+          <RangeBar from={vendorFrom} to={vendorTo} setFrom={setVendorFrom} setTo={setVendorTo} {...rangeLabels} />
+          <div className="flex justify-end">
+            <Button variant="secondary" size="sm" onClick={() => {
+              const lines = [
+                'Vendor Number,Vendor Name,Purchases,Paid,Outstanding',
+                ...vendorRows.map((r) => [
+                  r.vendorNumber, `"${r.vendorName.replace(/"/g, '""')}"`,
+                  r.purchases.toFixed(2), r.paid.toFixed(2), r.outstanding.toFixed(2)
+                ].join(','))
+              ];
+              const blob = new Blob([lines.join('\r\n')], { type: 'text/csv' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `Vendor-Report-${vendorTo || 'all-time'}.csv`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}>
+              <Download className="w-3.5 h-3.5" /> Download Vendor Report CSV
+            </Button>
+          </div>
+          <TableShell>
+            <Table className="text-left border-collapse">
+              <THead>
+                <TR className="hover:bg-transparent">
+                  <TH>Vendor</TH><TH className="text-right">Purchases</TH>
+                  <TH className="text-right">Paid</TH><TH className="text-right">Outstanding</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {vendorRows.length === 0 ? (
+                  <tr><TD colSpan={4} className="py-8 text-center text-muted-foreground">No vendor activity for this range.</TD></tr>
+                ) : vendorRows.map((row) => (
+                  <TR key={row.vendorId}>
+                    <TD>
+                      <div className="font-semibold">{row.vendorName}</div>
+                      <div className="text-[10px] font-mono text-muted-foreground">{row.vendorNumber}</div>
+                    </TD>
+                    <TD className="text-right font-mono">{formatINR(row.purchases)}</TD>
+                    <TD className="text-right font-mono text-emerald-800 dark:text-emerald-300">{formatINR(row.paid)}</TD>
+                    <TD className="text-right font-mono font-bold text-amber-800 dark:text-amber-300">{formatINR(row.outstanding)}</TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </TableShell>
+          <div className="text-[11px] font-mono text-muted-foreground">
+            Amounts are cumulative as of {dmy(vendorTo) || 'today'}. Purchase challans count by challan date; payments by payment date.
+          </div>
+        </div>
+      )}
+
+      {/* Profitability — cash and accrual views with margin detail */}
+      {activeReport === 'profit' && (
+        <div className="space-y-4">
+          <RangeBar from={profitFrom} to={profitTo} setFrom={setProfitFrom} setTo={setProfitTo} {...rangeLabels} />
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <KpiCard label="Cash income" value={formatINR(profitability.cash.income)} tone="success" />
+            <KpiCard label="Cash expense" value={formatINR(profitability.cash.expense)} tone="warning" />
+            <KpiCard label="Net cash income" value={formatINR(profitability.cash.net)} tone="primary" />
+            <KpiCard label="Accrual gross margin" value={formatINR(profitability.accrual.grossMargin)} tone="info" />
+          </div>
+          <div className="text-[11px] font-mono text-muted-foreground">
+            Accrual sales {formatINR(profitability.accrual.sales)} · purchase cost {formatINR(profitability.accrual.cogs)} · GST {formatINR(profitability.accrual.gst)}.
+            Cash view is customer money collected minus vendor money paid.
+          </div>
+          <TableShell>
+            <div className="p-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Margin by product</div>
+            <Table className="text-left border-collapse">
+              <THead>
+                <TR className="hover:bg-transparent">
+                  <TH>Product</TH><TH className="text-right">Qty</TH><TH className="text-right">Revenue</TH>
+                  <TH className="text-right">Cost</TH><TH className="text-right">Margin</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {profitability.byProduct.length === 0 ? (
+                  <tr><TD colSpan={5} className="py-6 text-center text-muted-foreground">No billed products in this range.</TD></tr>
+                ) : profitability.byProduct.map((row) => (
+                  <TR key={row.productId}>
+                    <TD>{row.productName}</TD>
+                    <TD className="text-right font-mono">{row.quantity}</TD>
+                    <TD className="text-right font-mono">{formatINR(row.revenue)}</TD>
+                    <TD className="text-right font-mono">{formatINR(row.cost)}</TD>
+                    <TD className="text-right font-mono font-bold">{formatINR(row.margin)}</TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </TableShell>
+          <TableShell>
+            <div className="p-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">Contribution by customer</div>
+            <Table className="text-left border-collapse">
+              <THead>
+                <TR className="hover:bg-transparent">
+                  <TH>Party</TH><TH className="text-right">Billed</TH><TH className="text-right">Cost</TH>
+                  <TH className="text-right">Margin</TH><TH className="text-right">Collected</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {profitability.byCustomer.length === 0 ? (
+                  <tr><TD colSpan={5} className="py-6 text-center text-muted-foreground">No customer sales in this range.</TD></tr>
+                ) : profitability.byCustomer.map((row) => (
+                  <TR key={row.customerId}>
+                    <TD>{row.customerName}</TD>
+                    <TD className="text-right font-mono">{formatINR(row.revenue)}</TD>
+                    <TD className="text-right font-mono">{formatINR(row.cost)}</TD>
+                    <TD className="text-right font-mono font-bold">{formatINR(row.margin)}</TD>
+                    <TD className="text-right font-mono">{formatINR(row.collected)}</TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </TableShell>
         </div>
       )}
     </div>

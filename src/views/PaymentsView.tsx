@@ -11,7 +11,7 @@ import {
 import { Modal } from '../components/common/Modal';
 import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 import { Badge } from '../components/common/Badge';
-import { Alert, Button, Input, DateInput, Label, PageHeader, SearchInput, Select, TableShell, Table, THead, TBody, TR, TH, TD } from '../components/ui';
+import { Alert, Button, Input, DateInput, Label, PageHeader, SearchInput, Select, TableShell, Table, THead, TBody, TR, TH, TD, Tabs } from '../components/ui';
 import { useT } from '../i18n';
 
 interface PaymentsViewProps {
@@ -32,6 +32,11 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     invoicePayments,
     invoices,
     customers,
+    vendors,
+    vendorPayments,
+    recordVendorPayment,
+    cancelVendorPayment,
+    getVendorOutstanding,
     createBulkInvoicePayment,
     cancelInvoicePayment,
     getInvoiceOutstanding
@@ -52,6 +57,42 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
   const [bulkReference, setBulkReference] = useState('');
   const [bulkNotes, setBulkNotes] = useState('');
 
+  // Vendor payments (flat, oldest-first) — a separate panel in this screen.
+  const [panel, setPanel] = useState<'customers' | 'vendors'>('customers');
+  const [vendorId, setVendorId] = useState('');
+  const [vendorAmount, setVendorAmount] = useState(0);
+  const [vendorDate, setVendorDate] = useState(kolkataCalendarDay(new Date()));
+  const [vendorMethod, setVendorMethod] = useState<PaymentMethod>('BANK_TRANSFER');
+  const [vendorReference, setVendorReference] = useState('');
+  const [vendorNotes, setVendorNotes] = useState('');
+  const [vendorError, setVendorError] = useState('');
+  const [cancelVendorPaymentId, setCancelVendorPaymentId] = useState<string | null>(null);
+
+  const activeVendors = Object.values(vendors).filter((v) => v.is_active);
+  const vendorsWithDues = activeVendors.filter((v) => getVendorOutstanding(v.id) > 0.005);
+  const vendorRows = Object.values(vendorPayments)
+    .sort((a, b) => b.payment_date.localeCompare(a.payment_date));
+
+  const confirmCancelVendorPayment = (reason: string) => {
+    if (!cancelVendorPaymentId) return;
+    const result = cancelVendorPayment(cancelVendorPaymentId, reason);
+    if (!result.success) window.alert(result.error || 'Payment could not be cancelled.');
+  };
+
+  const handleVendorPayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    setVendorError('');
+    if (!vendorId) { setVendorError('Select a vendor.'); return; }
+    const result = recordVendorPayment({
+      vendorId, amount: Number(vendorAmount), paymentDate: new Date(vendorDate).toISOString(),
+      paymentMethod: vendorMethod, referenceNumber: vendorReference, notes: vendorNotes
+    });
+    if (!result.success) { setVendorError(result.error || 'Payment could not be recorded.'); return; }
+    setVendorAmount(0);
+    setVendorReference('');
+    setVendorNotes('');
+  };
+
   const finalizedInvoicesWithOutstanding = Object.values(invoices).filter((i) => {
     if (i.status !== 'FINALIZED') return false;
     const { outstanding } = getInvoiceOutstanding(i.id);
@@ -65,7 +106,7 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
     a.invoice_number.localeCompare(b.invoice_number, undefined, { numeric: true });
 
   const customersWithDues = Object.values(customers).filter(
-    (c) => c.is_active && finalizedInvoicesWithOutstanding.some((i) => i.customer_id === c.id)
+    (c) => finalizedInvoicesWithOutstanding.some((i) => i.customer_id === c.id)
   );
   const bulkBills = bulkCustomerId
     ? finalizedInvoicesWithOutstanding.filter((i) => i.customer_id === bulkCustomerId).sort(byOldestFirst)
@@ -225,7 +266,17 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         }
       />
 
-      {/* Payments Register Table */}
+      <Tabs
+        ariaLabel="Payment type"
+        activeId={panel}
+        onSelect={(id) => setPanel(id as 'customers' | 'vendors')}
+        tabs={[
+          { id: 'customers', label: 'Customer Collections' },
+          { id: 'vendors', label: 'Vendor Payments' }
+        ]}
+      />
+
+      {panel === 'customers' ? (
       <TableShell>
         <div className="overflow-x-auto">
           <Table className="text-left border-collapse">
@@ -313,6 +364,85 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
           </Table>
         </div>
       </TableShell>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <form onSubmit={handleVendorPayment} className="space-y-3 p-4 bg-card border border-border rounded-lg text-xs">
+            <h2 className="text-sm font-bold">Record Vendor Payment</h2>
+            {vendorError && <Alert tone="destructive">{vendorError}</Alert>}
+            <div>
+              <Label className="mb-1">Vendor</Label>
+              <Select value={vendorId} onChange={(e) => setVendorId(e.target.value)} className="w-full">
+                <option value="">Select vendor</option>
+                {vendorsWithDues.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.vendor_number} — {v.vendor_name} (due {formatINR(getVendorOutstanding(v.id))})
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <Label className="mb-1">Amount</Label>
+                <Input type="number" min="0.01" step="0.01" value={vendorAmount}
+                  onChange={(e) => setVendorAmount(Number(e.target.value))} className="w-full font-mono" />
+              </div>
+              <div>
+                <Label className="mb-1">Date</Label>
+                <DateInput value={vendorDate} onChange={setVendorDate} className="w-full font-mono" ariaLabel="Vendor payment date" />
+              </div>
+              <div>
+                <Label className="mb-1">Method</Label>
+                <Select value={vendorMethod} onChange={(e) => setVendorMethod(e.target.value as PaymentMethod)} className="w-full">
+                  <option value="CASH">Cash</option>
+                  <option value="BANK_TRANSFER">Bank Transfer</option>
+                  <option value="CHEQUE">Cheque</option>
+                  <option value="UPI">UPI</option>
+                </Select>
+              </div>
+              <div>
+                <Label className="mb-1">Reference</Label>
+                <Input value={vendorReference} onChange={(e) => setVendorReference(e.target.value)} className="w-full" />
+              </div>
+            </div>
+            <div>
+              <Label className="mb-1">Notes</Label>
+              <Input value={vendorNotes} onChange={(e) => setVendorNotes(e.target.value)} className="w-full" />
+            </div>
+            <Button type="submit" variant="primary" size="sm">Record Payment</Button>
+          </form>
+          <TableShell>
+            <Table className="text-left border-collapse">
+              <THead>
+                <TR className="hover:bg-transparent">
+                  <TH>Date</TH><TH>Vendor</TH><TH>Method</TH><TH className="text-right">Amount</TH>
+                  <TH>Status</TH><TH className="text-right">Action</TH>
+                </TR>
+              </THead>
+              <TBody>
+                {vendorRows.length === 0 ? (
+                  <tr><TD colSpan={6} className="py-8 text-center text-muted-foreground">No vendor payments recorded.</TD></tr>
+                ) : vendorRows.map((p) => (
+                  <TR key={p.id}>
+                    <TD className="font-mono">{formatDateDMY(p.payment_date)}</TD>
+                    <TD>{vendors[p.vendor_id]?.vendor_name || p.vendor_id}</TD>
+                    <TD>{p.payment_method}</TD>
+                    <TD className="text-right font-mono font-bold">{formatINR(p.amount)}</TD>
+                    <TD className="text-[11px]">{p.status === 'ACTIVE' ? 'Active' : 'Cancelled'}</TD>
+                    <TD className="text-right">
+                      {p.status === 'ACTIVE' && (
+                        <Button variant="secondary" size="sm" className="text-[10px] px-2 py-1"
+                          onClick={() => setCancelVendorPaymentId(p.id)}>
+                          Cancel
+                        </Button>
+                      )}
+                    </TD>
+                  </TR>
+                ))}
+              </TBody>
+            </Table>
+          </TableShell>
+        </div>
+      )}
 
       {/* Bulk Collection Modal — one receipt amount across several bills */}
       <Modal
@@ -499,6 +629,15 @@ export const PaymentsView: React.FC<PaymentsViewProps> = ({
         confirmLabel={t('payments.cancelConfirm')}
         onClose={() => setCancelPaymentId(null)}
         onConfirm={confirmCancelPayment}
+      />
+
+      <ReasonPromptModal
+        isOpen={cancelVendorPaymentId !== null}
+        title="Cancel vendor payment"
+        prompt="Reason for cancelling this vendor payment"
+        confirmLabel="Cancel payment"
+        onClose={() => setCancelVendorPaymentId(null)}
+        onConfirm={confirmCancelVendorPayment}
       />
     </div>
   );

@@ -88,6 +88,9 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
   const domainUpserts: Array<[string, { upsert: (e: Record<string, unknown>) => void }]> = [
     ['business_settings:upsert', Repositories.businessSettings],
     ['customers:upsert', Repositories.customers],
+    ['vendors:upsert', Repositories.vendors],
+    ['vendor_product_prices:upsert', Repositories.vendorPrices],
+    ['vendor_payments:upsert', Repositories.vendorPayments],
     ['products:upsert', Repositories.products],
     ['product_prices:upsert', Repositories.productPrices],
     ['product_units:upsert', Repositories.productUnits],

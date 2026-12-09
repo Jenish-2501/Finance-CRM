@@ -11,7 +11,7 @@ import { Modal } from '../components/common/Modal';
 import { Badge } from '../components/common/Badge';
 import { Button, Card, CardHeader, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Input, DateInput, Label, Select, Alert } from '../components/ui';
 import { useT } from '../i18n';
-import { convertQuantity, roundCurrency, toPcsDisplayQty, kolkataCalendarDay, formatBoxPcs, formatDateDMY } from '../utils/calculations';
+import { convertQuantity, roundCurrency, toPcsDisplayQty, kolkataCalendarDay, formatBoxPcs, formatDateDMY, formatINR } from '../utils/calculations';
 import { DeliveryChallanPrintView } from '../components/challan/DeliveryChallanPrintView';
 
 export const CompanyInventoryView: React.FC = () => {
@@ -25,6 +25,10 @@ export const CompanyInventoryView: React.FC = () => {
     getBoxMapping,
     inventoryMovements,
     createStockReceipt,
+    createVendorStockReceipt,
+    vendors,
+    vendorPrices,
+    getVendorProductPrice,
     createInventoryAdjustment,
     stockReceipts,
     customerInventoryMovements
@@ -41,6 +45,9 @@ export const CompanyInventoryView: React.FC = () => {
   const [receiptRef, setReceiptRef] = useState('');
   const [receiptDate, setReceiptDate] = useState(kolkataCalendarDay(new Date()));
   const [receiptNotes, setReceiptNotes] = useState('');
+  const [receiptMode, setReceiptMode] = useState<'MANUAL' | 'VENDOR'>('MANUAL');
+  const [receiptVendorId, setReceiptVendorId] = useState('');
+  const [receiptError, setReceiptError] = useState('');
   // Receipt lines carry quantity only. Selling base price is set at product
   // create / Adjust Price (Products screen) — never here, to avoid two
   // conflicting price entries. unit_cost persists as 0 (DB column is NOT
@@ -128,27 +135,45 @@ export const CompanyInventoryView: React.FC = () => {
     }
   };
 
+  const activePurchaseVendors = Object.values(vendors).filter((v) => v.is_active);
+  const purchasePriceFor = (item: { productId: string }) =>
+    receiptMode === 'VENDOR' && receiptVendorId
+      ? getVendorProductPrice(receiptVendorId, item.productId, entryUnitFor(item.productId))
+      : null;
+
   const handleSaveReceipt = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!receiptSupplier.trim() || receiptItems.length === 0) return;
+    setReceiptError('');
+    if (receiptItems.length === 0) return;
+    const lines = receiptItems.map((item) => ({
+      productId: item.productId,
+      // Mapped products are always received in PCS, regardless of stale state.
+      unitId: entryUnitFor(item.productId),
+      quantity: Number(item.quantity)
+    }));
 
-    createStockReceipt(
-      {
-        supplierName: receiptSupplier.trim(),
-        referenceNumber: receiptRef.trim(),
+    if (receiptMode === 'VENDOR') {
+      if (!receiptVendorId) { setReceiptError('Select a vendor.'); return; }
+      const result = createVendorStockReceipt({
+        vendorId: receiptVendorId,
         receiptDate: new Date(receiptDate).toISOString(),
-        notes: receiptNotes.trim()
-      },
-      receiptItems.map((item) => ({
-        productId: item.productId,
-        // Mapped products are always received in PCS, regardless of stale state.
-        unitId: entryUnitFor(item.productId),
-        quantity: Number(item.quantity),
-        // No price entry here by design — selling price lives on Products.
-        unitCost: 0
-      }))
-    );
-
+        lines,
+        notes: receiptNotes.trim(),
+        challanNumber: receiptRef.trim() || undefined
+      });
+      if (!result.success) { setReceiptError(result.error || 'Purchase challan could not be saved.'); return; }
+    } else {
+      if (!receiptSupplier.trim()) { setReceiptError('Enter the supplier name.'); return; }
+      createStockReceipt(
+        {
+          supplierName: receiptSupplier.trim(),
+          referenceNumber: receiptRef.trim(),
+          receiptDate: new Date(receiptDate).toISOString(),
+          notes: receiptNotes.trim()
+        },
+        lines.map((line) => ({ ...line, unitCost: 0 }))
+      );
+    }
     setIsReceiptModalOpen(false);
   };
 
@@ -435,17 +460,33 @@ export const CompanyInventoryView: React.FC = () => {
         maxWidth="2xl"
       >
         <form onSubmit={handleSaveReceipt} className="space-y-4 text-xs">
+          <div className="flex gap-2">
+            <Button type="button" variant={receiptMode === 'MANUAL' ? 'primary' : 'secondary'} size="sm"
+              onClick={() => setReceiptMode('MANUAL')}>Manual Stock Add</Button>
+            <Button type="button" variant={receiptMode === 'VENDOR' ? 'primary' : 'secondary'} size="sm"
+              onClick={() => setReceiptMode('VENDOR')}>Vendor Purchase Challan</Button>
+          </div>
+          {receiptError && <Alert tone="destructive">{receiptError}</Alert>}
           <div className="grid grid-cols-3 gap-3">
             <div className="col-span-2">
-              <Label className="mb-1">{t('companyInventory.supplier')}</Label>
-              <Input
-                type="text"
-                required
-                value={receiptSupplier}
-                onChange={(e) => setReceiptSupplier(e.target.value)}
-                className="w-full"
-                placeholder={t('companyInventory.supplierPh')}
-              />
+              <Label className="mb-1">{receiptMode === 'VENDOR' ? 'Vendor' : t('companyInventory.supplier')}</Label>
+              {receiptMode === 'VENDOR' ? (
+                <Select value={receiptVendorId} onChange={(e) => setReceiptVendorId(e.target.value)} className="w-full">
+                  <option value="">Select vendor</option>
+                  {activePurchaseVendors.map((v) => (
+                    <option key={v.id} value={v.id}>{v.vendor_number} — {v.vendor_name}</option>
+                  ))}
+                </Select>
+              ) : (
+                <Input
+                  type="text"
+                  required
+                  value={receiptSupplier}
+                  onChange={(e) => setReceiptSupplier(e.target.value)}
+                  className="w-full"
+                  placeholder={t('companyInventory.supplierPh')}
+                />
+              )}
             </div>
 
             <div>
@@ -570,6 +611,19 @@ export const CompanyInventoryView: React.FC = () => {
                       </Button>
                     )}
                   </div>
+                  {receiptMode === 'VENDOR' && (() => {
+                    const price = purchasePriceFor(item);
+                    return (
+                      <div className="col-span-12 flex justify-between border-t border-border pt-1 text-[11px] font-mono">
+                        <span className={price === null ? 'text-destructive' : 'text-muted-foreground'}>
+                          Purchase price: {price === null ? 'Not set for this vendor' : formatINR(price)}
+                        </span>
+                        <span className="font-semibold">
+                          Amount: {price === null ? '—' : formatINR(price * Number(item.quantity))}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
               ))}
             </div>
