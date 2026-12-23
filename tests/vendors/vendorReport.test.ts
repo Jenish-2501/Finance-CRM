@@ -34,6 +34,40 @@ describe('vendor report', () => {
     expect(rows[0]).toMatchObject({ purchases: 400, paid: 100, outstanding: 300 });
   });
 
+  it('sorts ascending by vendor code, not name', () => {
+    const other: Vendor = { ...vendor(), id: 'v2', vendor_number: 'V-2', vendor_name: 'Aardvark' };
+    const first: Vendor = { ...vendor(), id: 'v1', vendor_number: 'V-1', vendor_name: 'Zebra' };
+    const rows = buildVendorReportRows({
+      vendors: { v2: other, v1: first },
+      stockReceipts: { r1: receipt('r1', '2026-01-05'), r2: { ...receipt('r2', '2026-01-06'), vendor_id: 'v2' } },
+      stockReceiptItems: { i1: item('i1', 'r1', 400), i2: { ...item('i2', 'r2', 200) } },
+      vendorPayments: {}
+    });
+    expect(rows.map((r) => r.vendorNumber)).toEqual(['V-1', 'V-2']);
+  });
+
+  it('deducts vendor returns from purchases and payable', () => {
+    const rows = buildVendorReportRows({
+      vendors: { v1: vendor() },
+      stockReceipts: { r1: receipt('r1', '2026-01-05') },
+      stockReceiptItems: { i1: item('i1', 'r1', 400) },
+      vendorPayments: {},
+      vendorReturns: {
+        vr1: {
+          id: 'vr1', vendor_id: 'v1', return_number: 'RET-1', return_date: '2026-01-12',
+          notes: '', status: 'ACTIVE', created_at: '', updated_at: ''
+        }
+      },
+      vendorReturnItems: {
+        vri1: {
+          id: 'vri1', vendor_return_id: 'vr1', product_id: 'p1', unit_id: 'uom-pcs',
+          quantity: 2, unit_cost: 20, total_cost: 40, created_at: ''
+        }
+      }
+    });
+    expect(rows[0]).toMatchObject({ purchases: 360, paid: 0, outstanding: 360 });
+  });
+
   it('omits vendors with no activity in range', () => {
     const rows = buildVendorReportRows({
       vendors: { v1: vendor() }, stockReceipts: {}, stockReceiptItems: {},

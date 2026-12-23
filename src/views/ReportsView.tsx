@@ -82,7 +82,9 @@ export const ReportsView: React.FC = () => {
     vendors,
     stockReceipts,
     stockReceiptItems,
-    vendorPayments
+    vendorPayments,
+    vendorReturns,
+    vendorReturnItems
   } = useAccountingStore();
 
   const [activeReport, setActiveReport] = useState<'partyPayments' | 'gst' | 'vendors' | 'profit'>('partyPayments');
@@ -196,7 +198,8 @@ export const ReportsView: React.FC = () => {
 
   const totalTaxCollected = roundCurrency(gstr1.totals.cgst + gstr1.totals.sgst + gstr1.totals.igst);
   const vendorRows = buildVendorReportRows({
-    vendors, stockReceipts, stockReceiptItems, vendorPayments, to: vendorTo || undefined
+    vendors, stockReceipts, stockReceiptItems, vendorPayments, vendorReturns, vendorReturnItems,
+    to: vendorTo || undefined
   });
   const profitability = buildProfitabilityModel({
     invoices, invoiceItems, invoicePayments, vendorPayments, customers,

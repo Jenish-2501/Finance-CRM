@@ -76,6 +76,9 @@ import {
   VendorPriceHistory,
   VendorPayment,
   VendorChallanSeries,
+  VendorReturn,
+  VendorReturnItem,
+  VendorReturnSeries,
   StockReceipt,
   StockReceiptItem,
   InventoryMovement,
@@ -186,6 +189,9 @@ interface AccountingState {
   vendorPriceHistory: Record<string, VendorPriceHistory>;
   vendorPayments: Record<string, VendorPayment>;
   vendorChallanSeries: Record<string, VendorChallanSeries>;
+  vendorReturns: Record<string, VendorReturn>;
+  vendorReturnItems: Record<string, VendorReturnItem>;
+  vendorReturnSeries: Record<string, VendorReturnSeries>;
   products: Record<string, Product>;
   productUnits: Record<string, ProductUnit>;
   productPrices: Record<string, ProductPrice>;
@@ -248,6 +254,8 @@ interface AccountingState {
   setVendorProductPrice: (data: { vendorId: string; productId: string; unitId: string; price: number }) => { success: boolean; error?: string };
   clearVendorProductPrice: (vendorId: string, productId: string, unitId: string) => { success: boolean; error?: string };
   getVendorProductPrice: (vendorId: string, productId: string, unitId: string) => number | null;
+  /** Weighted-average price actually paid to this vendor for a product/unit. */
+  getVendorPurchaseCost: (vendorId: string, productId: string, unitId: string) => number | null;
   ensureVendorChallanSeries: (vendorId: string) => VendorChallanSeries;
   createVendorStockReceipt: (data: {
     vendorId: string;
@@ -265,9 +273,23 @@ interface AccountingState {
     notes?: string;
   }) => { success: boolean; paymentId?: string; error?: string };
   cancelVendorPayment: (paymentId: string, reason: string) => { success: boolean; error?: string };
+  updateVendorStockReceipt: (receiptId: string, patch: {
+    receiptDate?: string;
+    notes?: string;
+    lines?: Array<{ productId: string; unitId: string; quantity: number }>;
+  }) => { success: boolean; error?: string };
+  deleteVendorStockReceipt: (receiptId: string) => { success: boolean; error?: string };
+  createVendorReturn: (data: {
+    vendorId: string;
+    returnDate: string;
+    lines: Array<{ productId: string; unitId: string; quantity: number }>;
+    notes?: string;
+    returnNumber?: string;
+  }) => { success: boolean; returnId?: string; error?: string };
+  cancelVendorReturn: (returnId: string, reason: string) => { success: boolean; error?: string };
   getVendorOutstanding: (vendorId: string) => number;
   getVendorLedger: (vendorId: string) => Array<{
-    id: string; date: string; type: 'PURCHASE' | 'PAYMENT'; reference: string; debit: number; credit: number;
+    id: string; date: string; type: 'PURCHASE' | 'PAYMENT' | 'RETURN'; reference: string; debit: number; credit: number;
   }>;
   getWeightedAverageCost: (productId: string, unitId: string) => number;
 
@@ -611,6 +633,9 @@ export const useAccountingStore = create<AccountingState>()(
       vendorPriceHistory: {},
       vendorPayments: {},
       vendorChallanSeries: {},
+      vendorReturns: {},
+      vendorReturnItems: {},
+      vendorReturnSeries: {},
       products: { ...SEED_PRODUCTS },
       productUnits: { ...SEED_PRODUCT_UNITS },
       productPrices: { ...SEED_PRODUCT_PRICES },
@@ -653,7 +678,8 @@ export const useAccountingStore = create<AccountingState>()(
               netStockInPrimary += qtyInPrimary;
             } else if (
               mov.movement_type === 'CUSTOMER_DISPATCH' ||
-              mov.movement_type === 'ADJUSTMENT_OUT'
+              mov.movement_type === 'ADJUSTMENT_OUT' ||
+              mov.movement_type === 'VENDOR_RETURN'
             ) {
               netStockInPrimary -= qtyInPrimary;
             }
@@ -1309,6 +1335,25 @@ export const useAccountingStore = create<AccountingState>()(
         return row ? roundCurrency(row.price) : null;
       },
 
+      getVendorPurchaseCost: (vendorId, productId, unitId) => {
+        const s = get();
+        const receiptIds = new Set(
+          Object.values(s.stockReceipts)
+            .filter((r) => r.vendor_id === vendorId && r.source === 'VENDOR' && r.status === 'RECEIVED')
+            .map((r) => r.id)
+        );
+        let qty = 0;
+        let cost = 0;
+        for (const item of Object.values(s.stockReceiptItems)) {
+          if (!receiptIds.has(item.stock_receipt_id)) continue;
+          if (item.product_id !== productId || item.unit_id !== unitId) continue;
+          qty = roundCurrency(qty + item.quantity);
+          cost = roundCurrency(cost + item.total_cost);
+        }
+        if (qty > 0) return roundCurrency(cost / qty);
+        return s.getVendorProductPrice(vendorId, productId, unitId);
+      },
+
       setVendorProductPrice: ({ vendorId, productId, unitId, price }) => {
         if (!(price >= 0) || !Number.isFinite(price)) {
           return { success: false, error: 'Enter a valid purchase price.' };
@@ -1502,8 +1547,222 @@ export const useAccountingStore = create<AccountingState>()(
         return { success: true };
       },
 
+      updateVendorStockReceipt: (receiptId, patch) => {
+        const s = get();
+        const receipt = s.stockReceipts[receiptId];
+        if (!receipt || receipt.source !== 'VENDOR') {
+          return { success: false, error: 'Vendor purchase challan not found.' };
+        }
+        if (receipt.status !== 'RECEIVED') {
+          return { success: false, error: 'Cancelled challans cannot be edited.' };
+        }
+        const now = new Date().toISOString();
+        const day = patch.receiptDate === undefined ? receipt.receipt_date : patch.receiptDate;
+        const updatedReceipt: StockReceipt = {
+          ...receipt,
+          receipt_date: day,
+          challan_date: day,
+          notes: patch.notes === undefined ? receipt.notes : patch.notes,
+          updated_at: now
+        };
+        const oldItems = Object.values(s.stockReceiptItems).filter((i) => i.stock_receipt_id === receiptId);
+        const oldMovements = Object.values(s.inventoryMovements).filter(
+          (m) => m.reference_type === 'STOCK_RECEIPT' && m.reference_id === receiptId
+        );
+        let newItems: StockReceiptItem[] = oldItems;
+        let newMovements: InventoryMovement[] = oldMovements;
+        if (patch.lines) {
+          if (patch.lines.length === 0) return { success: false, error: 'Add at least one product.' };
+          for (const line of patch.lines) {
+            if (!(line.quantity > 0) || !Number.isFinite(line.quantity)) {
+              return { success: false, error: 'Quantities must be greater than zero.' };
+            }
+          }
+          newItems = patch.lines.map((line, index) => {
+            const previous = oldItems.find(
+              (i) => i.product_id === line.productId && i.unit_id === line.unitId
+            );
+            const cost = previous?.unit_cost ??
+              s.getVendorPurchaseCost(receipt.vendor_id || '', line.productId, line.unitId) ?? 0;
+            return {
+              id: `sri-${receiptId}-${index + 1}-${Date.now()}`,
+              stock_receipt_id: receiptId,
+              product_id: line.productId,
+              unit_id: line.unitId,
+              quantity: roundCurrency(line.quantity),
+              unit_cost: cost,
+              total_cost: roundCurrency(line.quantity * cost),
+              created_at: now
+            };
+          });
+          newMovements = patch.lines.map((line, index) => ({
+            id: `im-${receiptId}-${index + 1}-${Date.now()}`,
+            product_id: line.productId,
+            unit_id: line.unitId,
+            quantity: roundCurrency(line.quantity),
+            movement_type: 'STOCK_IN',
+            movement_date: day,
+            reference_type: 'STOCK_RECEIPT',
+            reference_id: receiptId,
+            notes: `Purchase challan ${receipt.challan_number || receipt.receipt_number}`,
+            created_at: now,
+            created_by: OWNER_ID
+          }));
+        }
+        const nextItems = { ...s.stockReceiptItems };
+        for (const item of oldItems) delete nextItems[item.id];
+        for (const item of newItems) nextItems[item.id] = item;
+        const nextMovements = { ...s.inventoryMovements };
+        for (const mov of oldMovements) delete nextMovements[mov.id];
+        for (const mov of newMovements) nextMovements[mov.id] = mov;
+        set({
+          stockReceipts: { ...s.stockReceipts, [receiptId]: updatedReceipt },
+          stockReceiptItems: nextItems,
+          inventoryMovements: nextMovements
+        });
+        persistChanges(
+          {
+            stockReceipts: [updatedReceipt as unknown as Record<string, unknown>],
+            stockReceiptItems: newItems as unknown as Record<string, unknown>[],
+            inventoryMovements: newMovements as unknown as Record<string, unknown>[]
+          },
+          [
+            ...oldItems.map((i) => ({ table: 'stock_receipt_items', id: i.id })),
+            ...oldMovements.map((m) => ({ table: 'inventory_movements', id: m.id }))
+          ]
+        );
+        get().logAudit('VENDOR_CHALLAN_UPDATED', 'STOCK_RECEIPT', receiptId, updatedReceipt as unknown as Record<string, unknown>);
+        return { success: true };
+      },
+
+      deleteVendorStockReceipt: (receiptId) => {
+        const s = get();
+        const receipt = s.stockReceipts[receiptId];
+        if (!receipt || receipt.source !== 'VENDOR') {
+          return { success: false, error: 'Vendor purchase challan not found.' };
+        }
+        const items = Object.values(s.stockReceiptItems).filter((i) => i.stock_receipt_id === receiptId);
+        const movements = Object.values(s.inventoryMovements).filter(
+          (m) => m.reference_type === 'STOCK_RECEIPT' && m.reference_id === receiptId
+        );
+        const nextSeries = { ...s.vendorChallanSeries };
+        for (const series of Object.values(s.vendorChallanSeries)) {
+          if (series.vendor_id === receipt.vendor_id &&
+              receipt.challan_number === `CH-${s.vendors[receipt.vendor_id || '']?.vendor_number || ''}-${series.next_number - 1}`) {
+            nextSeries[series.id] = { ...series, next_number: Math.max(series.start_number, series.next_number - 1) };
+          }
+        }
+        const nextReceipts = { ...s.stockReceipts };
+        delete nextReceipts[receiptId];
+        const nextItems = { ...s.stockReceiptItems };
+        for (const item of items) delete nextItems[item.id];
+        const nextMovements = { ...s.inventoryMovements };
+        for (const mov of movements) delete nextMovements[mov.id];
+        set({ stockReceipts: nextReceipts, stockReceiptItems: nextItems, inventoryMovements: nextMovements, vendorChallanSeries: nextSeries });
+        persistChanges(
+          { vendorChallanSeries: Object.values(nextSeries).filter((x) => s.vendorChallanSeries[x.id] !== x) as unknown as Record<string, unknown>[] },
+          [
+            ...items.map((i) => ({ table: 'stock_receipt_items', id: i.id })),
+            ...movements.map((m) => ({ table: 'inventory_movements', id: m.id })),
+            { table: 'stock_receipts', id: receiptId }
+          ]
+        );
+        get().logAudit('VENDOR_CHALLAN_DELETED', 'STOCK_RECEIPT', receiptId, null, receipt as unknown as Record<string, unknown>);
+        return { success: true };
+      },
+
+      createVendorReturn: ({ vendorId, returnDate, lines, notes = '', returnNumber }) => {
+        const s = get();
+        const vendor = s.vendors[vendorId];
+        if (!vendor) return { success: false, error: 'Vendor not found.' };
+        if (!vendor.is_active) return { success: false, error: 'Vendor is disabled.' };
+        if (!lines || lines.length === 0) return { success: false, error: 'Add at least one product.' };
+        const priced = lines.map((line) => {
+          if (!(line.quantity > 0) || !Number.isFinite(line.quantity)) {
+            return { error: 'Return quantities must be greater than zero.' };
+          }
+          const cost = s.getVendorPurchaseCost(vendorId, line.productId, line.unitId);
+          if (cost === null) {
+            return { error: 'No purchase price found for this vendor product.' };
+          }
+          return { ...line, unitCost: cost, totalCost: roundCurrency(line.quantity * cost) };
+        });
+        const failed = priced.find((p) => 'error' in p);
+        if (failed && 'error' in failed) return { success: false, error: failed.error };
+
+        const now = new Date().toISOString();
+        const day = returnDate || now;
+        let series = Object.values(s.vendorReturnSeries).find((x) => x.vendor_id === vendorId);
+        if (!series) {
+          series = {
+            id: `vrs-${Date.now()}`, vendor_id: vendorId, next_number: 1, start_number: 1, created_at: now
+          };
+        }
+        const number = (returnNumber || '').trim() || `RET-${vendor.vendor_number}-${series.next_number}`;
+        const nextSeries: VendorReturnSeries = { ...series, next_number: series.next_number + 1 };
+        const returnId = `vret-${Date.now()}`;
+        const doc: VendorReturn = {
+          id: returnId, vendor_id: vendorId, return_number: number,
+          return_date: day, notes, status: 'ACTIVE', created_at: now, updated_at: now
+        };
+        const items: VendorReturnItem[] = (priced as Array<{
+          productId: string; unitId: string; quantity: number; unitCost: number; totalCost: number;
+        }>).map((line, index) => ({
+          id: `vri-${returnId}-${index + 1}`,
+          vendor_return_id: returnId, product_id: line.productId, unit_id: line.unitId,
+          quantity: roundCurrency(line.quantity), unit_cost: line.unitCost,
+          total_cost: line.totalCost, created_at: now
+        }));
+        const movements: InventoryMovement[] = items.map((item, index) => ({
+          id: `im-ret-${returnId}-${index + 1}`,
+          product_id: item.product_id, unit_id: item.unit_id, quantity: item.quantity,
+          movement_type: 'VENDOR_RETURN', movement_date: day,
+          reference_type: 'VENDOR_RETURN', reference_id: returnId,
+          notes: `Return to vendor ${vendor.vendor_name} (${number})`,
+          created_at: now, created_by: OWNER_ID
+        }));
+        set({
+          vendorReturns: { ...s.vendorReturns, [returnId]: doc },
+          vendorReturnItems: { ...s.vendorReturnItems, ...Object.fromEntries(items.map((i) => [i.id, i])) },
+          vendorReturnSeries: { ...s.vendorReturnSeries, [nextSeries.id]: nextSeries },
+          inventoryMovements: { ...s.inventoryMovements, ...Object.fromEntries(movements.map((m) => [m.id, m])) }
+        });
+        persistDiff({
+          vendorReturns: [doc as unknown as Record<string, unknown>],
+          vendorReturnItems: items as unknown as Record<string, unknown>[],
+          vendorReturnSeries: [nextSeries as unknown as Record<string, unknown>],
+          inventoryMovements: movements as unknown as Record<string, unknown>[]
+        });
+        get().logAudit('VENDOR_RETURN_CREATED', 'VENDOR_RETURN', returnId, doc as unknown as Record<string, unknown>);
+        return { success: true, returnId };
+      },
+
+      cancelVendorReturn: (returnId, reason) => {
+        const s = get();
+        const doc = s.vendorReturns[returnId];
+        if (!doc) return { success: false, error: 'Vendor return not found.' };
+        if (doc.status !== 'ACTIVE') return { success: false, error: 'Return is already cancelled.' };
+        const updated: VendorReturn = {
+          ...doc, status: 'CANCELLED',
+          notes: doc.notes ? `${doc.notes} | Cancelled: ${reason}` : `Cancelled: ${reason}`,
+          updated_at: new Date().toISOString()
+        };
+        const movements = Object.values(s.inventoryMovements).filter(
+          (m) => m.reference_type === 'VENDOR_RETURN' && m.reference_id === returnId
+        );
+        const nextMovements = { ...s.inventoryMovements };
+        for (const m of movements) delete nextMovements[m.id];
+        set({ vendorReturns: { ...s.vendorReturns, [returnId]: updated }, inventoryMovements: nextMovements });
+        persistChanges(
+          { vendorReturns: [updated as unknown as Record<string, unknown>] },
+          movements.map((m) => ({ table: 'inventory_movements', id: m.id }))
+        );
+        get().logAudit('VENDOR_RETURN_CANCELLED', 'VENDOR_RETURN', returnId, updated as unknown as Record<string, unknown>, doc as unknown as Record<string, unknown>, { reason });
+        return { success: true };
+      },
+
       getVendorOutstanding: (vendorId) => {
-        const { stockReceipts, stockReceiptItems, vendorPayments } = get();
+        const { stockReceipts, stockReceiptItems, vendorPayments, vendorReturns, vendorReturnItems } = get();
         const receiptIds = new Set(
           Object.values(stockReceipts)
             .filter((r) => r.vendor_id === vendorId && r.status === 'RECEIVED')
@@ -1512,16 +1771,24 @@ export const useAccountingStore = create<AccountingState>()(
         const purchased = Object.values(stockReceiptItems)
           .filter((i) => receiptIds.has(i.stock_receipt_id))
           .reduce((s, i) => roundCurrency(s + i.total_cost), 0);
+        const returnIds = new Set(
+          Object.values(vendorReturns)
+            .filter((r) => r.vendor_id === vendorId && r.status === 'ACTIVE')
+            .map((r) => r.id)
+        );
+        const returned = Object.values(vendorReturnItems)
+          .filter((i) => returnIds.has(i.vendor_return_id))
+          .reduce((s, i) => roundCurrency(s + i.total_cost), 0);
         const paid = Object.values(vendorPayments)
           .filter((p) => p.vendor_id === vendorId && p.status === 'ACTIVE')
           .reduce((s, p) => roundCurrency(s + p.amount), 0);
-        return roundCurrency(Math.max(0, purchased - paid));
+        return roundCurrency(Math.max(0, purchased - returned - paid));
       },
 
       getVendorLedger: (vendorId) => {
-        const { stockReceipts, stockReceiptItems, vendorPayments } = get();
+        const { stockReceipts, stockReceiptItems, vendorPayments, vendorReturns, vendorReturnItems } = get();
         const entries: Array<{
-          id: string; date: string; type: 'PURCHASE' | 'PAYMENT'; reference: string; debit: number; credit: number;
+          id: string; date: string; type: 'PURCHASE' | 'PAYMENT' | 'RETURN'; reference: string; debit: number; credit: number;
         }> = [];
         for (const receipt of Object.values(stockReceipts)) {
           if (receipt.vendor_id !== vendorId || receipt.status !== 'RECEIVED') continue;
@@ -1532,6 +1799,16 @@ export const useAccountingStore = create<AccountingState>()(
             id: receipt.id, date: receipt.challan_date || receipt.receipt_date,
             type: 'PURCHASE', reference: receipt.challan_number || receipt.receipt_number,
             debit: total, credit: 0
+          });
+        }
+        for (const ret of Object.values(vendorReturns)) {
+          if (ret.vendor_id !== vendorId || ret.status !== 'ACTIVE') continue;
+          const total = Object.values(vendorReturnItems)
+            .filter((i) => i.vendor_return_id === ret.id)
+            .reduce((s, i) => roundCurrency(s + i.total_cost), 0);
+          entries.push({
+            id: ret.id, date: ret.return_date, type: 'RETURN',
+            reference: ret.return_number, debit: 0, credit: total
           });
         }
         for (const payment of Object.values(vendorPayments)) {
@@ -4135,6 +4412,9 @@ export const useAccountingStore = create<AccountingState>()(
           [before.vendorPriceHistory as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorPriceHistory'],
           [before.vendorPayments as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorPayments'],
           [before.vendorChallanSeries as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorChallanSeries'],
+          [before.vendorReturns as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorReturns'],
+          [before.vendorReturnItems as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorReturnItems'],
+          [before.vendorReturnSeries as unknown as Record<string, unknown>, {} as Record<string, unknown>, 'vendorReturnSeries'],
           [before.products as unknown as Record<string, unknown>, SEED_PRODUCTS as unknown as Record<string, unknown>, 'products'],
           [before.productUnits as unknown as Record<string, unknown>, SEED_PRODUCT_UNITS as unknown as Record<string, unknown>, 'productUnits'],
           [before.productPrices as unknown as Record<string, unknown>, SEED_PRODUCT_PRICES as unknown as Record<string, unknown>, 'productPrices'],
@@ -4172,6 +4452,9 @@ export const useAccountingStore = create<AccountingState>()(
           vendorPriceHistory: {},
           vendorPayments: {},
           vendorChallanSeries: {},
+      vendorReturns: {},
+      vendorReturnItems: {},
+      vendorReturnSeries: {},
           products: { ...SEED_PRODUCTS },
           productUnits: { ...SEED_PRODUCT_UNITS },
           productPrices: { ...SEED_PRODUCT_PRICES },

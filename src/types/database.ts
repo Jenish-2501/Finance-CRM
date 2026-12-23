@@ -152,6 +152,36 @@ export interface VendorChallanSeries {
   created_at: string;
 }
 
+export interface VendorReturn {
+  id: string;
+  vendor_id: string;
+  return_number: string;
+  return_date: string;
+  notes: string;
+  status: 'ACTIVE' | 'CANCELLED';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VendorReturnItem {
+  id: string;
+  vendor_return_id: string;
+  product_id: string;
+  unit_id: string;
+  quantity: number;
+  unit_cost: number;
+  total_cost: number;
+  created_at: string;
+}
+
+export interface VendorReturnSeries {
+  id: string;
+  vendor_id: string;
+  next_number: number;
+  start_number: number;
+  created_at: string;
+}
+
 export interface Product {
   id: string;
   product_name: string;
@@ -244,7 +274,8 @@ export type InventoryMovementType =
   | 'CUSTOMER_DISPATCH'
   | 'CUSTOMER_RETURN'
   | 'ADJUSTMENT_IN'
-  | 'ADJUSTMENT_OUT';
+  | 'ADJUSTMENT_OUT'
+  | 'VENDOR_RETURN';
 
 export interface InventoryMovement {
   id: string;
@@ -253,7 +284,7 @@ export interface InventoryMovement {
   quantity: number; // Always positive magnitude; sign is governed by movement_type
   movement_type: InventoryMovementType;
   movement_date: string;
-  reference_type: 'STOCK_RECEIPT' | 'CUSTOMER_DISPATCH' | 'CUSTOMER_RETURN' | 'MANUAL_ADJUSTMENT';
+  reference_type: 'STOCK_RECEIPT' | 'CUSTOMER_DISPATCH' | 'CUSTOMER_RETURN' | 'MANUAL_ADJUSTMENT' | 'VENDOR_RETURN';
   reference_id: string;
   notes: string;
   created_at: string;

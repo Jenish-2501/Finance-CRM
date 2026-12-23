@@ -67,4 +67,55 @@ describe('vendor purchases and payments', () => {
     expect(api.getVendorLedger(vendor.id).some((e) => e.type === 'PAYMENT')).toBe(false);
     expect(api.cancelVendorPayment(payment.paymentId!, 'again').success).toBe(false);
   });
+
+  it('edits and deletes a purchase challan and handles vendor returns', async () => {
+    let api = (await store()).getState();
+    const vendor = api.createVendor({
+      vendor_name: 'Edit Return Supplies', vendor_number: 'V-9002', gst_number: '',
+      pan: '', mobile: '', address: '', city: '', state: '', country: '', postal_code: '',
+      is_active: true
+    }).vendor!;
+    const product = api.createProduct(
+      { product_name: 'Returnable Widget', hsn_code: 'RW-1', description: '', primary_unit_id: 'uom-pcs', is_active: true },
+      100
+    );
+    api.setVendorProductPrice({ vendorId: vendor.id, productId: product.id, unitId: 'uom-pcs', price: 50 });
+
+    const created = api.createVendorStockReceipt({
+      vendorId: vendor.id, receiptDate: '2026-02-01T06:00:00Z',
+      lines: [{ productId: product.id, unitId: 'uom-pcs', quantity: 10 }]
+    });
+    expect(created.success).toBe(true);
+    api = (await store()).getState();
+    expect(api.getVendorOutstanding(vendor.id)).toBe(500);
+    expect(api.getCurrentCompanyStock(product.id)).toBe(10);
+
+    const edited = api.updateVendorStockReceipt(created.receiptId!, {
+      lines: [{ productId: product.id, unitId: 'uom-pcs', quantity: 12 }]
+    });
+    expect(edited.success).toBe(true);
+    api = (await store()).getState();
+    expect(api.getVendorOutstanding(vendor.id)).toBe(600);
+    expect(api.getCurrentCompanyStock(product.id)).toBe(12);
+
+    const returned = api.createVendorReturn({
+      vendorId: vendor.id, returnDate: '2026-02-10T06:00:00Z',
+      lines: [{ productId: product.id, unitId: 'uom-pcs', quantity: 2 }]
+    });
+    expect(returned.success).toBe(true);
+    api = (await store()).getState();
+    expect(api.getCurrentCompanyStock(product.id)).toBe(10);
+    expect(api.getVendorOutstanding(vendor.id)).toBe(500);
+    expect(api.getVendorLedger(vendor.id).some((e) => e.type === 'RETURN' && e.credit === 100)).toBe(true);
+
+    expect(api.cancelVendorReturn(returned.returnId!, 'Sent back again').success).toBe(true);
+    api = (await store()).getState();
+    expect(api.getCurrentCompanyStock(product.id)).toBe(12);
+    expect(api.getVendorOutstanding(vendor.id)).toBe(600);
+
+    expect(api.deleteVendorStockReceipt(created.receiptId!).success).toBe(true);
+    api = (await store()).getState();
+    expect(api.getCurrentCompanyStock(product.id)).toBe(0);
+    expect(api.getVendorOutstanding(vendor.id)).toBe(0);
+  });
 });

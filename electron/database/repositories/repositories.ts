@@ -16,6 +16,9 @@ export const VendorPriceRepository = makeRepo('vendor_product_prices');
 export const VendorPriceHistoryRepository = makeRepo('vendor_price_history');
 export const VendorPaymentRepository = makeRepo('vendor_payments');
 export const VendorChallanSeriesRepository = makeRepo('vendor_challan_series');
+export const VendorReturnRepository = makeRepo('vendor_returns');
+export const VendorReturnItemRepository = makeRepo('vendor_return_items');
+export const VendorReturnSeriesRepository = makeRepo('vendor_return_series');
 export const BusinessSettingsRepository = makeRepo('business_settings');
 export const UomRepository = makeRepo('uoms');
 export const ProductRepository = makeRepo('products');
@@ -44,6 +47,9 @@ export const Repositories = {
   vendorPriceHistory: VendorPriceHistoryRepository,
   vendorPayments: VendorPaymentRepository,
   vendorChallanSeries: VendorChallanSeriesRepository,
+  vendorReturns: VendorReturnRepository,
+  vendorReturnItems: VendorReturnItemRepository,
+  vendorReturnSeries: VendorReturnSeriesRepository,
   products: ProductRepository,
   productUnits: ProductUnitRepository,
   productPrices: ProductPriceRepository,

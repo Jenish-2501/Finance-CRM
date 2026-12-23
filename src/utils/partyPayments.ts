@@ -97,5 +97,10 @@ export function buildPartyPaymentRows(input: {
       balance: outstanding
     });
   }
-  return rows.sort((a, b) => a.customerName.localeCompare(b.customerName));
+  // Ascending by party code, then name as a stable tie-breaker.
+  return rows.sort(
+    (a, b) =>
+      (a.customerNumber || '').localeCompare(b.customerNumber || '', undefined, { numeric: true }) ||
+      a.customerName.localeCompare(b.customerName)
+  );
 }

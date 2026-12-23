@@ -122,7 +122,7 @@ describe('buildPartyPaymentRows — the party-wise payment model', () => {
     expect(rows.find((r) => r.customerId === delta)).toBeUndefined();
   });
 
-  it('rows come out sorted by party name (the PDF keeps that order)', () => {
+  it('rows come out sorted by party code ascending (the PDF keeps that order)', () => {
     const s = state();
     const rows = buildPartyPaymentRows({ customers: s.customers, invoices: s.invoices, payments: s.invoicePayments });
     const names = rows.map((r) => r.customerName);
@@ -196,6 +196,21 @@ describe('buildPartyPaymentRows — pure edge cases (crafted slices)', () => {
     });
     // Bill A overpaid → balance 0, paid capped at 1000; bill B untouched.
     expect(rows[0]).toMatchObject({ billCount: 2, totalBilled: 1500, totalPaid: 1000, balance: 500 });
+  });
+
+  it('sorts ascending by party code, not name', () => {
+    const rows = buildPartyPaymentRows({
+      customers: {
+        c2: cust('c2', 'Aardvark Traders'),
+        c1: cust('c1', 'Zebra Traders')
+      },
+      invoices: {
+        a: inv('a', 'c2', 500, 'FINALIZED'),
+        b: inv('b', 'c1', 500, 'FINALIZED')
+      },
+      payments: {}
+    });
+    expect(rows.map((r) => r.customerNumber)).toEqual(['c1', 'c2']);
   });
 
   it('excludes a fully settled party with no collection in the range', () => {

@@ -60,6 +60,36 @@ export const vendorChallanSeries = sqliteTable('vendor_challan_series', {
   createdAt: text('created_at').notNull(),
 });
 
+export const vendorReturns = sqliteTable('vendor_returns', {
+  id: text('id').primaryKey(),
+  vendorId: text('vendor_id').notNull(),
+  returnNumber: text('return_number').notNull(),
+  returnDate: text('return_date').notNull(),
+  notes: text('notes').notNull().default(''),
+  status: text('status').notNull().default('ACTIVE'),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const vendorReturnItems = sqliteTable('vendor_return_items', {
+  id: text('id').primaryKey(),
+  vendorReturnId: text('vendor_return_id').notNull(),
+  productId: text('product_id').notNull(),
+  unitId: text('unit_id').notNull(),
+  quantity: real('quantity').notNull(),
+  unitCost: real('unit_cost').notNull(),
+  totalCost: real('total_cost').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
+export const vendorReturnSeries = sqliteTable('vendor_return_series', {
+  id: text('id').primaryKey(),
+  vendorId: text('vendor_id').notNull(),
+  nextNumber: integer('next_number').notNull(),
+  startNumber: integer('start_number').notNull(),
+  createdAt: text('created_at').notNull(),
+});
+
 export type VendorRow = typeof vendors.$inferSelect;
 export type VendorProductPriceRow = typeof vendorProductPrices.$inferSelect;
 export type VendorPaymentRow = typeof vendorPayments.$inferSelect;

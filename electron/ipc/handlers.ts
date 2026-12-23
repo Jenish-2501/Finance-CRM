@@ -91,6 +91,8 @@ export function registerIpcHandlers(getWindow: () => BrowserWindow | null): void
     ['vendors:upsert', Repositories.vendors],
     ['vendor_product_prices:upsert', Repositories.vendorPrices],
     ['vendor_payments:upsert', Repositories.vendorPayments],
+    ['vendor_returns:upsert', Repositories.vendorReturns],
+    ['vendor_return_items:upsert', Repositories.vendorReturnItems],
     ['products:upsert', Repositories.products],
     ['product_prices:upsert', Repositories.productPrices],
     ['product_units:upsert', Repositories.productUnits],

@@ -216,7 +216,7 @@ computed in 3 places) dies with the sales/outstanding duplicates; `buildMovement
 pdfDocuments.ts but is currently unused. No P&L / balance-sheet / cash-flow / aging / trial-balance (gap G1).
 Party Payments tab: `src/utils/partyPayments.ts` (`buildPartyPaymentRows`) is the SINGLE source for the
 screen table and the one-PDF party payment report — FINALIZED bills only, inactive customers excluded,
-ONLY parties with money still to collect are listed, sorted by name A→Z. From/To uses a dd-mm-yyyy
+ONLY parties with money still to collect are listed, sorted by party code ascending (then name). From/To uses a dd-mm-yyyy
 field with a calendar picker and defaults to the current month. The figures are CUMULATIVE as of the
 To date (all-time when no To): bills by `invoice_date` up to that date, ACTIVE payments by
 `payment_date` up to that date, clamped per bill so an overpaid bill cannot cancel another's balance;
@@ -555,7 +555,12 @@ like customers. `vendor_product_prices` holds one current purchase price per ven
 mode, and in vendor mode rate/amount are read-only from the vendor price (no price entry at stock add).
 `createVendorStockReceipt` refuses lines without a vendor price and fills `unit_cost`/`total_cost` from
 it. `vendor_payments` are flat ACTIVE receipts; `getVendorOutstanding`/`getVendorLedger` track what is
-owed, oldest bills treated as settled first. Reports: Vendor Report (cumulative as of To date) and
+owed, oldest bills treated as settled first. Vendor purchase challans can be edited (date/lines) and deleted; deleting reverses stock and payable.
+v29 adds `vendor_returns` / `vendor_return_items` / `vendor_return_series`: returning goods to a vendor
+creates a `VENDOR_RETURN` stock-out movement and credits the vendor at the weighted-average purchase
+price actually paid to that vendor (`getVendorPurchaseCost`). Returns can be cancelled, reversing the
+stock and credit. Reports: Vendor Report (cumulative as of To date, sorted by vendor code ascending)
+and
 Net Income / Margin — cash = customer collections − vendor payments; accrual = net sales − COGS using
 `invoice_items.cost_price_snapshot` (weighted-average cost frozen at billing). Tests in `tests/vendors/`.
 

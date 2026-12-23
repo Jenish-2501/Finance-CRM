@@ -17,9 +17,18 @@ export function buildVendorReportRows(input: {
   stockReceipts: Record<string, StockReceipt>;
   stockReceiptItems: Record<string, StockReceiptItem>;
   vendorPayments: Record<string, VendorPayment>;
+  vendorReturns?: Record<string, import('../types/database').VendorReturn>;
+  vendorReturnItems?: Record<string, import('../types/database').VendorReturnItem>;
   to?: string;
 }): VendorReportRow[] {
   const asOf = input.to || '';
+  const totalsByReturn = new Map<string, number>();
+  for (const item of Object.values(input.vendorReturnItems ?? {})) {
+    totalsByReturn.set(
+      item.vendor_return_id,
+      roundCurrency((totalsByReturn.get(item.vendor_return_id) ?? 0) + item.total_cost)
+    );
+  }
   const totalsByReceipt = new Map<string, number>();
   for (const item of Object.values(input.stockReceiptItems)) {
     totalsByReceipt.set(
@@ -42,15 +51,27 @@ export function buildVendorReportRows(input: {
       if (asOf && p.payment_date.slice(0, 10) > asOf) continue;
       paid = roundCurrency(paid + p.amount);
     }
-    if (purchases <= 0 && paid <= 0) continue;
+    let returned = 0;
+    for (const ret of Object.values(input.vendorReturns ?? {})) {
+      if (ret.vendor_id !== vendor.id || ret.status !== 'ACTIVE') continue;
+      const day = ret.return_date.slice(0, 10);
+      if (asOf && day > asOf) continue;
+      returned = roundCurrency(returned + (totalsByReturn.get(ret.id) ?? 0));
+    }
+    if (purchases <= 0 && paid <= 0 && returned <= 0) continue;
     rows.push({
       vendorId: vendor.id,
       vendorName: vendor.vendor_name,
       vendorNumber: vendor.vendor_number,
-      purchases,
+      purchases: roundCurrency(purchases - returned),
       paid,
-      outstanding: roundCurrency(Math.max(0, purchases - paid))
+      outstanding: roundCurrency(Math.max(0, purchases - returned - paid))
     });
   }
-  return rows.sort((a, b) => a.vendorName.localeCompare(b.vendorName));
+  // Ascending by vendor code, then name as a stable tie-breaker.
+  return rows.sort(
+    (a, b) =>
+      (a.vendorNumber || '').localeCompare(b.vendorNumber || '', undefined, { numeric: true }) ||
+      a.vendorName.localeCompare(b.vendorName)
+  );
 }

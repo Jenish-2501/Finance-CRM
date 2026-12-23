@@ -5,9 +5,13 @@ import {
   Plus,
   Search,
   SlidersHorizontal,
-  Printer
+  Printer,
+  RotateCcw,
+  Pencil,
+  Trash2
 } from 'lucide-react';
 import { Modal } from '../components/common/Modal';
+import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 import { Badge } from '../components/common/Badge';
 import { Button, Card, CardHeader, PageHeader, SearchInput, TableShell, Table, THead, TBody, TR, TH, TD, Tabs, Input, DateInput, Label, Select, Alert } from '../components/ui';
 import { useT } from '../i18n';
@@ -26,9 +30,17 @@ export const CompanyInventoryView: React.FC = () => {
     inventoryMovements,
     createStockReceipt,
     createVendorStockReceipt,
+    updateVendorStockReceipt,
+    deleteVendorStockReceipt,
+    createVendorReturn,
+    cancelVendorReturn,
     vendors,
+    vendorReturns,
+    vendorReturnItems,
+    stockReceiptItems,
     vendorPrices,
     getVendorProductPrice,
+    getVendorPurchaseCost,
     createInventoryAdjustment,
     stockReceipts,
     customerInventoryMovements
@@ -52,9 +64,50 @@ export const CompanyInventoryView: React.FC = () => {
   // create / Adjust Price (Products screen) — never here, to avoid two
   // conflicting price entries. unit_cost persists as 0 (DB column is NOT
   // NULL; nothing reads it — see StockReceiptItem).
-  const [receiptItems, setReceiptItems] = useState([
-    { productId: 'prod-1', unitId: 'uom-pcs', quantity: 500 }
-  ]);
+  // No default product or quantity — admin picks a product and enters quantity.
+  const [receiptItems, setReceiptItems] = useState<Array<{
+    productId: string; unitId: string; quantity: number | '';
+  }>>([]);
+  const [editingReceiptId, setEditingReceiptId] = useState<string | null>(null);
+
+  // Vendor return challan (goods sent back to vendor, reducing stock & payable)
+  const [isReturnModalOpen, setIsReturnModalOpen] = useState(false);
+  const [returnVendorId, setReturnVendorId] = useState('');
+  const [returnDate, setReturnDate] = useState(kolkataCalendarDay(new Date()));
+  const [returnNotes, setReturnNotes] = useState('');
+  const [returnLines, setReturnLines] = useState<Array<{
+    productId: string; unitId: string; quantity: number | '';
+  }>>([]);
+  const [returnError, setReturnError] = useState('');
+  const [cancelReturnId, setCancelReturnId] = useState<string | null>(null);
+
+  const openVendorReturn = () => {
+    setReturnVendorId('');
+    setReturnDate(kolkataCalendarDay(new Date()));
+    setReturnNotes('');
+    setReturnLines([]);
+    setReturnError('');
+    setIsReturnModalOpen(true);
+  };
+  const handleSaveVendorReturn = (e: React.FormEvent) => {
+    e.preventDefault();
+    setReturnError('');
+    if (!returnVendorId) { setReturnError('Select a vendor.'); return; }
+    if (returnLines.length === 0 || returnLines.some((l) => !l.productId || !(Number(l.quantity) > 0))) {
+      setReturnError('Select a product and enter a quantity for every line.');
+      return;
+    }
+    const result = createVendorReturn({
+      vendorId: returnVendorId,
+      returnDate: new Date(returnDate).toISOString(),
+      notes: returnNotes.trim(),
+      lines: returnLines.map((l) => ({
+        productId: l.productId, unitId: entryUnitFor(l.productId), quantity: Number(l.quantity)
+      }))
+    });
+    if (!result.success) { setReturnError(result.error || 'Vendor return could not be saved.'); return; }
+    setIsReturnModalOpen(false);
+  };
 
   // Stock Adjustment Form
   const [adjustProductId, setAdjustProductId] = useState('prod-1');
@@ -116,17 +169,28 @@ export const CompanyInventoryView: React.FC = () => {
     setReceiptRef(`PO-${Math.floor(10000 + Math.random() * 90000)}`);
     setReceiptDate(kolkataCalendarDay(new Date()));
     setReceiptNotes('');
-    const firstId = allProducts[0]?.id || 'prod-1';
-    setReceiptItems([{ productId: firstId, unitId: entryUnitFor(firstId), quantity: 500 }]);
+    setReceiptItems([]);
+    setEditingReceiptId(null);
+    setReceiptError('');
+    setIsReceiptModalOpen(true);
+  };
+
+  const handleOpenReceiptEdit = (sr: typeof stockReceipts[string]) => {
+    setReceiptMode('VENDOR');
+    setReceiptVendorId(sr.vendor_id || '');
+    setReceiptRef(sr.challan_number || sr.receipt_number);
+    setReceiptDate(kolkataCalendarDay(sr.challan_date || sr.receipt_date));
+    setReceiptNotes(sr.notes);
+    setReceiptItems(Object.values(stockReceiptItems)
+      .filter((i) => i.stock_receipt_id === sr.id)
+      .map((i) => ({ productId: i.product_id, unitId: i.unit_id, quantity: i.quantity })));
+    setEditingReceiptId(sr.id);
+    setReceiptError('');
     setIsReceiptModalOpen(true);
   };
 
   const handleAddReceiptItem = () => {
-    const firstId = allProducts[0]?.id || 'prod-1';
-    setReceiptItems([
-      ...receiptItems,
-      { productId: firstId, unitId: entryUnitFor(firstId), quantity: 100 }
-    ]);
+    setReceiptItems([...receiptItems, { productId: '', unitId: '', quantity: '' }]);
   };
 
   const handleRemoveReceiptItem = (index: number) => {
@@ -144,7 +208,11 @@ export const CompanyInventoryView: React.FC = () => {
   const handleSaveReceipt = (e: React.FormEvent) => {
     e.preventDefault();
     setReceiptError('');
-    if (receiptItems.length === 0) return;
+    if (receiptItems.length === 0) { setReceiptError('Add at least one product line.'); return; }
+    if (receiptItems.some((item) => !item.productId || !(Number(item.quantity) > 0))) {
+      setReceiptError('Select a product and enter a quantity for every line.');
+      return;
+    }
     const lines = receiptItems.map((item) => ({
       productId: item.productId,
       // Mapped products are always received in PCS, regardless of stale state.
@@ -154,13 +222,19 @@ export const CompanyInventoryView: React.FC = () => {
 
     if (receiptMode === 'VENDOR') {
       if (!receiptVendorId) { setReceiptError('Select a vendor.'); return; }
-      const result = createVendorStockReceipt({
-        vendorId: receiptVendorId,
-        receiptDate: new Date(receiptDate).toISOString(),
-        lines,
-        notes: receiptNotes.trim(),
-        challanNumber: receiptRef.trim() || undefined
-      });
+      const result = editingReceiptId
+        ? updateVendorStockReceipt(editingReceiptId, {
+            receiptDate: new Date(receiptDate).toISOString(),
+            notes: receiptNotes.trim(),
+            lines
+          })
+        : createVendorStockReceipt({
+            vendorId: receiptVendorId,
+            receiptDate: new Date(receiptDate).toISOString(),
+            lines,
+            notes: receiptNotes.trim(),
+            challanNumber: receiptRef.trim() || undefined
+          });
       if (!result.success) { setReceiptError(result.error || 'Purchase challan could not be saved.'); return; }
     } else {
       if (!receiptSupplier.trim()) { setReceiptError('Enter the supplier name.'); return; }
@@ -223,6 +297,10 @@ export const CompanyInventoryView: React.FC = () => {
             <Button variant="secondary" size="sm" onClick={() => setIsAdjustModalOpen(true)}>
               <SlidersHorizontal className="w-3.5 h-3.5 text-muted-foreground" />
               <span>{t('companyInventory.adjust')}</span>
+            </Button>
+            <Button variant="secondary" size="sm" onClick={openVendorReturn}>
+              <RotateCcw className="w-3.5 h-3.5 text-muted-foreground" />
+              <span>Vendor Return</span>
             </Button>
             <Button variant="primary" size="md" onClick={handleOpenReceipt}>
               <Plus className="w-3.5 h-3.5" />
@@ -442,12 +520,54 @@ export const CompanyInventoryView: React.FC = () => {
                   <div className="text-muted-foreground text-[11px] mt-0.5">{sr.notes}</div>
                 </div>
 
-                <div className="text-right font-mono text-muted-foreground">
-                  {formatDateDMY(sr.receipt_date)}
+                <div className="flex items-center gap-3">
+                  <div className="text-right font-mono text-muted-foreground">
+                    {formatDateDMY(sr.challan_date || sr.receipt_date)}
+                  </div>
+                  {sr.source === 'VENDOR' && sr.status === 'RECEIVED' && (
+                    <div className="flex gap-1">
+                      <Button variant="secondary" size="icon" title="Edit purchase challan" onClick={() => handleOpenReceiptEdit(sr)}>
+                        <Pencil className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button variant="secondary" size="icon" title="Delete purchase challan"
+                        onClick={() => {
+                          if (!window.confirm(`Delete purchase challan ${sr.challan_number || sr.receipt_number}? Stock and vendor payable will be reversed.`)) return;
+                          deleteVendorStockReceipt(sr.id);
+                        }}>
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
           </div>
+          {Object.values(vendorReturns).length > 0 && (
+            <div className="border-t border-border p-4 space-y-2">
+              <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Vendor Return Challans</div>
+              {Object.values(vendorReturns).map((ret) => {
+                const total = Object.values(vendorReturnItems)
+                  .filter((i) => i.vendor_return_id === ret.id)
+                  .reduce((s, i) => roundCurrency(s + i.total_cost), 0);
+                return (
+                  <div key={ret.id} className="flex items-center justify-between p-2 bg-muted rounded text-xs">
+                    <div>
+                      <div className="font-mono font-bold">{ret.return_number}{' '}
+                        <Badge variant={ret.status === 'ACTIVE' ? 'success' : 'neutral'}>{ret.status}</Badge>
+                      </div>
+                      <div className="text-muted-foreground">{vendors[ret.vendor_id]?.vendor_name || ret.vendor_id} · {formatDateDMY(ret.return_date)}</div>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono">
+                      <span className="font-bold">{formatINR(total)}</span>
+                      {ret.status === 'ACTIVE' && (
+                        <Button variant="secondary" size="sm" className="text-[10px]" onClick={() => setCancelReturnId(ret.id)}>Cancel</Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </Card>
       )}
 
@@ -455,8 +575,8 @@ export const CompanyInventoryView: React.FC = () => {
       <Modal
         isOpen={isReceiptModalOpen}
         onClose={() => setIsReceiptModalOpen(false)}
-        title={t('companyInventory.receiptTitle')}
-        subtitle={t('companyInventory.receiptSubtitle')}
+        title={editingReceiptId ? 'Edit Vendor Purchase Challan' : t('companyInventory.receiptTitle')}
+        subtitle={editingReceiptId ? 'Update challan date and line quantities' : t('companyInventory.receiptSubtitle')}
         maxWidth="2xl"
       >
         <form onSubmit={handleSaveReceipt} className="space-y-4 text-xs">
@@ -550,6 +670,7 @@ export const CompanyInventoryView: React.FC = () => {
                       }}
                       className="w-full text-xs"
                     >
+                      <option value="">-- Select a product --</option>
                       {allProducts.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.product_name} ({p.hsn_code || '-'})
@@ -776,6 +897,97 @@ export const CompanyInventoryView: React.FC = () => {
           />
         </Modal>
       )}
+
+      {/* Vendor Return Challan Modal */}
+      <Modal isOpen={isReturnModalOpen} onClose={() => setIsReturnModalOpen(false)}
+        title="Vendor Return Challan" subtitle="Return goods to the vendor — stock and payable reduce at the purchase price"
+        maxWidth="2xl">
+        <form onSubmit={handleSaveVendorReturn} className="space-y-3 text-xs">
+          {returnError && <Alert tone="destructive">{returnError}</Alert>}
+          <div className="grid grid-cols-3 gap-3">
+            <div className="col-span-2">
+              <Label className="mb-1">Vendor</Label>
+              <Select value={returnVendorId} onChange={(e) => setReturnVendorId(e.target.value)} className="w-full">
+                <option value="">Select vendor</option>
+                {activePurchaseVendors.map((v) => (
+                  <option key={v.id} value={v.id}>{v.vendor_number} — {v.vendor_name}</option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <Label className="mb-1">Return Date</Label>
+              <DateInput value={returnDate} onChange={setReturnDate} className="w-full font-mono" ariaLabel="Vendor return date" />
+            </div>
+            <div className="col-span-3">
+              <Label className="mb-1">Notes</Label>
+              <Input value={returnNotes} onChange={(e) => setReturnNotes(e.target.value)} className="w-full" />
+            </div>
+          </div>
+          <div className="border-t border-border pt-2">
+            <div className="flex justify-between items-center mb-2">
+              <span className="font-semibold uppercase text-[11px] text-muted-foreground">Returned items</span>
+              <Button type="button" variant="secondary" size="sm"
+                onClick={() => setReturnLines([...returnLines, { productId: '', unitId: '', quantity: '' }])}>
+                Add Item
+              </Button>
+            </div>
+            {returnLines.length === 0 ? (
+              <div className="text-muted-foreground py-3 text-center">Add a product to return.</div>
+            ) : returnLines.map((line, idx) => {
+              const cost = line.productId && returnVendorId
+                ? getVendorPurchaseCost(returnVendorId, line.productId, entryUnitFor(line.productId))
+                : null;
+              return (
+                <div key={idx} className="grid grid-cols-12 gap-2 items-center p-2 mb-2 bg-muted border border-border rounded">
+                  <div className="col-span-6">
+                    <Select value={line.productId} onChange={(e) => {
+                      const updated = [...returnLines];
+                      updated[idx].productId = e.target.value;
+                      updated[idx].unitId = entryUnitFor(e.target.value);
+                      setReturnLines(updated);
+                    }} className="w-full">
+                      <option value="">-- Select a product --</option>
+                      {allProducts.map((p) => <option key={p.id} value={p.id}>{p.product_name}</option>)}
+                    </Select>
+                  </div>
+                  <div className="col-span-4">
+                    <Input type="number" min="1" value={line.quantity} className="w-full font-mono"
+                      onChange={(e) => {
+                        const updated = [...returnLines];
+                        updated[idx].quantity = e.target.value === '' ? '' : Number(e.target.value);
+                        setReturnLines(updated);
+                      }} />
+                  </div>
+                  <div className="col-span-2 text-right">
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setReturnLines(returnLines.filter((_, i) => i !== idx))}>×</Button>
+                  </div>
+                  <div className="col-span-12 flex justify-between text-[11px] font-mono text-muted-foreground">
+                    <span>Purchase price: {cost === null ? '—' : formatINR(cost)}</span>
+                    <span>Credit: {cost === null || !(Number(line.quantity) > 0) ? '—' : formatINR(cost * Number(line.quantity))}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex justify-end gap-2 pt-2 border-t border-border">
+            <Button type="button" variant="secondary" size="sm" onClick={() => setIsReturnModalOpen(false)}>{t('common.cancel')}</Button>
+            <Button type="submit" variant="primary" size="sm">Save Vendor Return</Button>
+          </div>
+        </form>
+      </Modal>
+
+      <ReasonPromptModal
+        isOpen={cancelReturnId !== null}
+        title="Cancel vendor return"
+        prompt="Reason for cancelling this return"
+        confirmLabel="Cancel return"
+        onClose={() => setCancelReturnId(null)}
+        onConfirm={(reason) => {
+          if (!cancelReturnId) return;
+          const result = cancelVendorReturn(cancelReturnId, reason);
+          if (!result.success) window.alert(result.error || 'Could not cancel return.');
+        }}
+      />
     </div>
   );
 };
