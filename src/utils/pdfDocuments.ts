@@ -1513,6 +1513,287 @@ export function buildChallanBookletPdf(input: ChallanPdfInput): jsPDF {
   return doc;
 }
 
+/**
+ * Draws one landscape challan copy inside a 148.5 × 105 mm quadrant of an A4
+ * landscape 2×2 sheet. Every element of the portrait booklet is retained:
+ * header band, Gujarati info box, 10-row item grid, totals, 5-line notice,
+ * both signature lines and footer stamp — only spacing and type scale adjust.
+ */
+function drawChallanLandscapeCell(
+  doc: jsPDF,
+  input: ChallanPdfInput,
+  x0: number,
+  y0: number,
+  pageIndex: number,
+  pageCount: number
+): void {
+  const isReturn = input.direction === 'return';
+  const { business: biz, customer: cust, primaryMovement: mov, itemRows } = input;
+  const cellW = 148.5;
+  const cellH = 105;
+  const v = cellH / 148; // vertical scale from the A6 portrait booklet
+  const M = x0 + 7;
+  const RIGHT = x0 + cellW - 7;
+  const Y = (n: number) => y0 + n * v;
+  const firstPage = pageIndex === 0;
+
+  if (firstPage) {
+    // ---- Header band: title left, Gujarati business name centre, phone right ----
+    let y = Y(10);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(...MUTED);
+    doc.text(isReturn ? 'RETURN CHALLAN' : 'DELIVERY CHALLAN', M, y);
+
+    const bizGu = (biz.gujarati_name ?? '').trim();
+    const bizGuImg = bizGu ? gujaratiInlineImage(bizGu, 13, cellW - 56) : null;
+    if (bizGuImg) {
+      doc.addImage(bizGuImg.dataUrl, 'PNG', x0 + (cellW - bizGuImg.w) / 2, Y(11.2), bizGuImg.w, bizGuImg.h);
+    } else {
+      doc.setFont(SANS, 'bold');
+      doc.setFontSize(11);
+      doc.setTextColor(...INK);
+      doc.text(str(biz.business_name, 'Business').toUpperCase().substring(0, 34), x0 + cellW / 2, Y(15.2), { align: 'center' });
+    }
+
+    const phone = str(biz.phone, '');
+    if (phone) {
+      doc.setFont(SANS, 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(...INK);
+      const orderNo = str(biz.order_number, '');
+      if (orderNo) {
+        const combined = `Ph.No : ${phone.substring(0, 18)}  |  Order No. : ${orderNo.substring(0, 18)}`;
+        let hs = 8;
+        while (doc.getTextWidth(combined) > RIGHT - M - 36 && hs > 6.5) {
+          hs -= 0.5;
+          doc.setFontSize(hs);
+        }
+        doc.text(combined, RIGHT, y, { align: 'right' });
+      } else {
+        const phoneText = phone.substring(0, 18);
+        doc.text(phoneText, RIGHT, y, { align: 'right' });
+        doc.text('Ph.No :', RIGHT - doc.getTextWidth(phoneText) - 3, y, { align: 'right' });
+      }
+    }
+
+    // ---- Info box: customer (left) | challan number + date + time (right) ----
+    const boxTop = Y(20);
+    const boxH = 15 * v;
+    const boxMid = M + 76;
+    doc.setDrawColor(...INK);
+    doc.setLineWidth(0.4);
+    doc.rect(M, boxTop, RIGHT - M, boxH);
+    doc.setLineWidth(0.25);
+    doc.line(boxMid, boxTop, boxMid, boxTop + boxH);
+
+    const guName = (cust.gujarati_name ?? '').trim();
+    const custGuImg = guName ? gujaratiInlineImage(guName, 8, boxMid - M - 14) : null;
+    const nameLbl = guLabel(doc, 'નામ:', M + 2.5, Y(24.6), 7.5, 'left', 12);
+    const nameX = M + 2.5 + (nameLbl ? nameLbl.w + 1.5 : 9);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(...INK);
+    if (custGuImg) {
+      doc.addImage(custGuImg.dataUrl, 'PNG', nameX, Y(24.6) - (8 * 25.4) / 72 + (pdfLineHeight(8) - custGuImg.h) / 2, custGuImg.w, custGuImg.h);
+    } else {
+      doc.text(str(guName || cust.customer_name, 'Customer').substring(0, 38), nameX, Y(24.6));
+    }
+    const mobLbl = guLabel(doc, 'મોબાઈલ:', M + 2.5, Y(29.3), 7.5, 'left', 14);
+    const mobX = M + 2.5 + (mobLbl ? mobLbl.w + 1.5 : 13);
+    doc.setFont(SANS, 'normal');
+    doc.setFontSize(7.5);
+    doc.text(str(cust.mobile, '') || '-', mobX, Y(29.3));
+    const addrLbl = guLabel(doc, 'સરનામું:', M + 2.5, Y(33.8), 7.5, 'left', 17);
+    const addrX = M + 2.5 + (addrLbl ? addrLbl.w + 1.5 : 14);
+    const addrText = str(cust.address, '') || str(cust.city, '-');
+    doc.text(doc.splitTextToSize(addrText, boxMid - addrX - 2)[0] || addrText, addrX, Y(33.8));
+
+    const noLbl = guLabel(doc, 'ચલન નં.:', boxMid + 2.5, Y(26), 7.5, 'left', 16);
+    const noX = boxMid + 2.5 + (noLbl ? noLbl.w + 1.5 : 13);
+    doc.setFont(MONO, 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(...INK);
+    doc.text(str(mov.reference_id).substring(0, 16), noX, Y(26));
+    const dateLbl = guLabel(doc, 'તારીખ:', boxMid + 2.5, Y(31.5), 7.5, 'left', 14);
+    const dateX = boxMid + 2.5 + (dateLbl ? dateLbl.w + 1.5 : 7);
+    doc.setFont(SANS, 'normal');
+    const whenText = str(input.challanTime, '')
+      ? `${str(input.challanDate)} | ${str(input.challanTime)}`
+      : str(input.challanDate);
+    let dateSize = 8;
+    doc.setFontSize(dateSize);
+    while (doc.getTextWidth(whenText) > RIGHT - dateX - 1.2 && dateSize > 6.5) {
+      dateSize -= 0.5;
+      doc.setFontSize(dateSize);
+    }
+    doc.text(whenText.substring(0, 24), dateX, Y(31.5));
+  }
+
+  // ---- Items grid: # | Prod Name | Box | Pcs | Weight — 10 fixed rows/page ----
+  const kgText = (g: number): string => String(Number((g / 1000).toFixed(3)));
+  const isBoxRow = (r: ChallanPdfInput['itemRows'][number]): boolean =>
+    str(r.unitCode, '').toUpperCase() === 'BOX';
+  const colX = [M, M + 11, M + 70, M + 92, M + 112, RIGHT];
+  const headH = 6.5 * v;
+  const BODY_ROWS = 10;
+  const rowH = 5.8 * v;
+  const gridTop = firstPage ? Y(35) : Y(10);
+  const drawGridHead = (top: number) => {
+    doc.setFillColor(...WASH);
+    doc.rect(colX[0], top, RIGHT - M, headH, 'F');
+    doc.setDrawColor(...MUTED);
+    doc.setLineWidth(0.3);
+    doc.rect(colX[0], top, RIGHT - M, headH);
+    doc.setFont(SANS, 'bold');
+    doc.setFontSize(6.5);
+    doc.setTextColor(...INK);
+    ['#', 'Prod Name', 'Box', 'Pcs', 'Weight (KG)'].forEach((h, i) => {
+      doc.text(h, (colX[i] + colX[i + 1]) / 2, top + headH - 1.6, { align: 'center' });
+    });
+  };
+  const strokeFrame = (top: number, bottom: number) => {
+    doc.setDrawColor(...MUTED);
+    doc.setLineWidth(0.3);
+    doc.rect(colX[0], top, RIGHT - M, bottom - top);
+    for (const gx of [colX[1], colX[2], colX[3], colX[4]]) {
+      doc.setDrawColor(...LINE);
+      doc.setLineWidth(0.25);
+      doc.line(gx, top, gx, bottom);
+    }
+  };
+  const rowRule = (top: number) => {
+    doc.setDrawColor(...LINE);
+    doc.setLineWidth(0.25);
+    doc.line(colX[0], top + rowH, colX[5], top + rowH);
+  };
+
+  drawGridHead(gridTop);
+  let ty = gridTop + headH;
+  const pageRows = itemRows.slice(pageIndex * BODY_ROWS, (pageIndex + 1) * BODY_ROWS);
+  doc.setFont(SANS, 'normal');
+  doc.setFontSize(7);
+  pageRows.forEach((r, k) => {
+    const i = pageIndex * BODY_ROWS + k;
+    const boxLine = isBoxRow(r);
+    const sign = isReturn ? '-' : '';
+    doc.setFont(SANS, 'normal');
+    doc.setTextColor(...INK);
+    doc.text(String(i + 1), (colX[0] + colX[1]) / 2, ty + rowH - 1.4, { align: 'center' });
+    const pcsNote = !boxLine && r.grams != null && r.gramsPerPc != null ? r.gramsPerPc : null;
+    if (pcsNote !== null) {
+      doc.text(str(r.productName, '-').substring(0, 42), colX[1] + 1.5, ty + rowH * 0.42);
+      doc.setFontSize(5);
+      doc.setTextColor(...MUTED);
+      doc.text(`1 Pcs = ${Number(pcsNote.toFixed(3))} g`, colX[1] + 1.5, ty + rowH * 0.88);
+      doc.setFontSize(7);
+      doc.setTextColor(...INK);
+    } else {
+      doc.text(str(r.productName, '-').substring(0, 42), colX[1] + 1.5, ty + rowH - 1.4);
+    }
+    if (boxLine) {
+      doc.text(`${sign}${String(r.quantity)}`.substring(0, 10), colX[3] - 1.5, ty + rowH - 1.4, { align: 'right' });
+      doc.text('-', colX[4] - 1.5, ty + rowH - 1.4, { align: 'right' });
+      doc.text('-', colX[5] - 1.5, ty + rowH - 1.4, { align: 'right' });
+    } else {
+      doc.text('-', colX[3] - 1.5, ty + rowH - 1.4, { align: 'right' });
+      doc.text(`${sign}${String(r.quantity)}`.substring(0, 10), colX[4] - 1.5, ty + rowH - 1.4, { align: 'right' });
+      if (r.grams !== null && r.grams !== undefined) {
+        doc.setFont(SANS, 'bold');
+        doc.text(`${sign}${kgText(r.grams)}`.substring(0, 10), colX[5] - 1.5, ty + rowH - 1.4, { align: 'right' });
+        doc.setFont(SANS, 'normal');
+      } else {
+        doc.text('-', colX[5] - 1.5, ty + rowH - 1.4, { align: 'right' });
+      }
+    }
+    rowRule(ty);
+    ty += rowH;
+  });
+  for (let k = pageRows.length; k < BODY_ROWS; k++) {
+    rowRule(ty);
+    ty += rowH;
+  }
+  if (pageIndex < pageCount - 1) {
+    strokeFrame(gridTop, ty);
+    return;
+  }
+
+  // ---- Totals row ----
+  const footH = 6 * v;
+  const boxTotal = itemRows.filter((r) => isBoxRow(r)).reduce((s, r) => s + r.quantity, 0);
+  const pcsTotal = itemRows.filter((r) => !isBoxRow(r)).reduce((s, r) => s + r.quantity, 0);
+  const gramsTotal = itemRows.filter((r) => !isBoxRow(r)).reduce((s, r) => s + (r.grams ?? 0), 0);
+  doc.setFillColor(...WASH);
+  doc.rect(colX[0], ty, RIGHT - M, footH, 'F');
+  doc.setFont(SANS, 'bold');
+  doc.setFontSize(7);
+  doc.setTextColor(...INK);
+  guLabel(doc, 'કુલ', (colX[1] + colX[2]) / 2, ty + footH - 1.3, 7, 'center', 10);
+  const totalSign = isReturn ? '-' : '';
+  doc.text(boxTotal > 0 ? `${totalSign}${boxTotal}` : '-', colX[3] - 1.5, ty + footH - 1.3, { align: 'right' });
+  doc.text(pcsTotal > 0 ? `${totalSign}${pcsTotal}` : '-', colX[4] - 1.5, ty + footH - 1.3, { align: 'right' });
+  doc.text(gramsTotal > 0 ? `${totalSign}${kgText(gramsTotal)}` : '-', colX[5] - 1.5, ty + footH - 1.3, { align: 'right' });
+  strokeFrame(gridTop, ty + footH);
+  ty += footH + 4 * v;
+
+  // ---- Fixed Gujarati notice (all 5 lines, same glyph scale) ----
+  {
+    const noticeMaxW = RIGHT - M - 3.2;
+    const imgs = CHALLAN_NOTICE_GU.map((l) => gujaratiLineImagePx(l, 64));
+    const widest = Math.max(...imgs.map((i) => (i ? i.wPx : 0)));
+    const emCapMm = (6.5 * 25.4) / 72;
+    const mmPerPx = Math.min(emCapMm / 64, widest > 0 ? noticeMaxW / widest : Infinity);
+    for (let i = 0; i < CHALLAN_NOTICE_GU.length; i++) {
+      const img = imgs[i];
+      doc.setFillColor(...INK);
+      doc.circle(M + 1, ty - 1.0, 0.38, 'F');
+      if (img) {
+        doc.addImage(img.dataUrl, 'PNG', M + 3.0, ty - img.baselinePx * mmPerPx, img.wPx * mmPerPx, img.hPx * mmPerPx);
+      }
+      ty += 3.4;
+    }
+  }
+
+  // ---- Signatures: માલ લેનારની સહી / માલ આપનારની સહી ----
+  const sigY = Math.max(ty + 1, y0 + cellH - 8);
+  const leftSig = guLabel(doc, 'માલ લેનારની સહી', M, sigY, 7, 'left', 30);
+  const leftSigEnd = M + (leftSig ? leftSig.w + 2 : 28);
+  doc.setDrawColor(...MUTED);
+  doc.setLineWidth(0.3);
+  doc.line(leftSigEnd, sigY + 0.8, M + 62, sigY + 0.8);
+  guLabel(doc, 'માલ આપનારની સહી', RIGHT - 18, sigY, 7, 'right', 30);
+  doc.line(RIGHT - 16, sigY + 0.8, RIGHT, sigY + 0.8);
+}
+
+/**
+ * A4 LANDSCAPE 2×2 booklet: four 148.5 × 105 mm quadrants with cut lines, of
+ * which TWO are filled per print — top-left CUSTOMER COPY, top-right OFFICE
+ * COPY — so one customer challan prints two copies at a time on one A4 sheet.
+ * Every design element of the portrait booklet is preserved.
+ */
+export function buildChallanA4BookletPdf(input: ChallanPdfInput): jsPDF {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'landscape' }); // 297 × 210
+  const pageCount = challanPageCount(input.itemRows.length);
+  const label = challanFooterLabel(input);
+  for (let p = 0; p < pageCount; p++) {
+    if (p > 0) doc.addPage();
+    drawChallanLandscapeCell(doc, input, 0, 0, p, pageCount);       // top-left: customer
+    drawChallanLandscapeCell(doc, input, 148.5, 0, p, pageCount);   // top-right: office
+    // 2×2 cut grid: vertical split and horizontal split.
+    doc.setDrawColor(...LINE);
+    doc.setLineWidth(0.25);
+    doc.setLineDashPattern([0.8, 0.9], 0);
+    doc.line(148.5, 3, 148.5, 207);
+    doc.line(3, 105, 294, 105);
+    doc.setLineDashPattern([], 0);
+  }
+  stampFooter(doc, label, 'CUSTOMER COPY', { h: 104, margin: 7, width: 141.5 }, []);
+  stampFooter(doc, label, 'OFFICE COPY', { h: 104, margin: 155.5, width: 290 }, []);
+  drawWatermark(doc, input.logoDataUrl, 148.5, 105, 0);
+  drawWatermark(doc, input.logoDataUrl, 148.5, 105, 148.5);
+  return doc;
+}
+
 // ---------------------------------------------------------------------------
 // CUSTOMER MOVEMENT LEDGER (deliveries + returns, client-shareable statement)
 // ---------------------------------------------------------------------------

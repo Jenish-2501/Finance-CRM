@@ -327,16 +327,16 @@ item row — the slip shows both the transferred piece count and how it becomes 
 `-`), blank ruled filler rows keep the footer position stable; કુલ totals row (per-column Σ);
 bulleted fixed Gujarati notice printed at one uniform glyph size; centred low-opacity logo
 watermark on every page; two signature lines pinned to the page bottom (far left / far right,
-line after the label). Printing uses `buildChallanBookletPdf`: an A5 LANDSCAPE sheet
-(210×148) carrying TWO full challan copies side by side — shared page-wise drawer
-`drawChallanCopyPage` (x0=0 customer copy left, x0=105 office copy right; both paginate in
-lockstep, 10 rows/page), dashed cut line at x=105, footers labelled CUSTOMER COPY / OFFICE COPY,
-per-column watermarks (`drawWatermark` x0). `buildChallanPdf` remains the single-copy A6 (105×148)
-document (same drawer, x0=0). Layout locked by `tests/challan-pdf/` (jsdom: Gujarati images absent —
-tests assert Latin values only). On paper the booklet is printed as a 300 DPI raster of that exact PDF
-(see M16 `printing:printPages`): same design, but the raster is rotated 90° and printed as named A5
-**portrait** (148 × 210 mm) with both copies stacked, so the driver prints the challan instead of the
-PDF viewer surface and only one A5 sheet is used.
+line after the label). Printing uses `buildChallanA4BookletPdf` (`DeliveryChallanPrintView`): an **A4 LANDSCAPE** sheet
+(297×210) laid out as a **2×2 grid of four 148.5×105 mm quadrants** with dashed cut lines at x=148.5
+and y=105. Two quadrants are filled per print — top-left CUSTOMER COPY, top-right OFFICE COPY — with
+bottom row left blank. `drawChallanLandscapeCell` retains every design element of the portrait booklet
+(header band, Gujarati info box, 10 fixed item rows/page, totals, 5-line notice, both signature lines,
+footer stamp and watermark), adjusting only spacing/font size. Extra item rows paginate in lockstep.
+`buildChallanBookletPdf` (A5 landscape two-up) and `buildChallanPdf` (single A6) remain for compatibility.
+Layout locked by `tests/challan-pdf/` (jsdom: Gujarati images absent — tests assert Latin values only).
+On paper the booklet is printed as a 300 DPI raster of that exact PDF (`printing:printPages`); the
+bridge auto-detects named **A4 landscape** from the page size, so no rotation is needed.
 All invoice/ledger PDFs are ASCII-only ("Rs. " for the rupee sign; the "≈" glyph is banned — it
 rendered as garbage in the WinAnsi core fonts, see `tests/invoice/invoicePcsRef.test.tsx`).
 Invoice print type scale: the A4 invoice paper was stepped up after client feedback that the printed
@@ -474,10 +474,9 @@ helper, and prints one full-bleed image per sheet from a plain white HTML page
 (`electron/utils/printPages.ts`, `buildPrintSheets`): `@page` and `webContents.print` both use the
 page's own size with `marginType: 'none'`, and named paper formats (`resolvePrintPaper`) are used so
 Windows drivers pick the right tray instead of a custom micron size. Invoices/reports keep their
-natural A4 portrait; the challan booklet's A5 landscape PDF (two copies side by side) is printed with
-`rotate: true`: `buildPrintSheets` swaps the sheet to **148 x 210 mm A5 portrait** and rotates the same
-raster 90°, so the two copies are stacked on one portrait sheet — the setting users previously had to
-apply by hand in the PDF viewer. The pixels are the PDF's own — the same bytes Preview shows and
+natural A4 portrait; the challan booklet's A4 landscape PDF (2×2 four-slot grid, two copies filled)
+resolves via `resolvePrintPaper(297, 210)` to named **A4 landscape** with no rotation: `buildPrintSheets`
+builds one white sheet per rasterized PDF page at that exact size. The pixels are the PDF's own — the same bytes Preview shows and
 Download saves — so there is no HTML re-render and no download-then-print double work. Pagination is
 `break-before` on every sheet after the first, which cannot leave a trailing blank page. If
 rasterisation is unavailable the helper falls back to `printing:printPdf` unchanged (without rotation);

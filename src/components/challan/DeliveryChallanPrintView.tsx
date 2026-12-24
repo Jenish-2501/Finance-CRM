@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAccountingStore } from '../../store/accountingStore';
 import { roundCurrency, formatChallanDateDMY, formatChallanTimeHM } from '../../utils/calculations';
-import { buildChallanBookletPdf, docToBase64 } from '../../utils/pdfDocuments';
+import { buildChallanA4BookletPdf, docToBase64 } from '../../utils/pdfDocuments';
 import { printPdfDocument } from '../../utils/printDocument';
 import type jsPDF from 'jspdf';
 import { Printer, X, Download, RefreshCw } from 'lucide-react';
@@ -113,7 +113,7 @@ export const DeliveryChallanPrintView: React.FC<DeliveryChallanPrintViewProps> =
   // the shop pins the right half to its own records.
   const doc: jsPDF | null = useMemo(() => {
     if (!docInput) return null;
-    return buildChallanBookletPdf({
+    return buildChallanA4BookletPdf({
       business: businessSettings,
       customer: docInput.customer,
       primaryMovement: docInput.primaryMovement,

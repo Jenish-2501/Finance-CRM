@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildChallanPdf, buildChallanBookletPdf, type ChallanPdfInput } from '../../src/utils/pdfDocuments';
+import { buildChallanPdf, buildChallanBookletPdf, buildChallanA4BookletPdf, type ChallanPdfInput } from '../../src/utils/pdfDocuments';
 import { SEED_BUSINESS_SETTINGS } from '../../src/data/seedData';
 import type { Customer, CustomerInventoryMovement } from '../../src/types/database';
 
@@ -325,5 +325,29 @@ describe('challan booklet geometry — right copy mirrors the left', () => {
     expect(runs[1].x - runs[0].x).toBeCloseTo(105, 1);
     // And the row starts clear of its copy's title (title ends ≈ M + 28).
     expect(runs[1].x).toBeGreaterThan(135);
+  });
+});
+
+describe('challan A4 landscape 2×2 booklet — two copies filled', () => {
+  it('prints on A4 landscape with Customer and Office copies in the top row', () => {
+    const doc = buildChallanA4BookletPdf(input());
+    expect(doc.internal.pageSize.getWidth()).toBeCloseTo(297, 1);
+    expect(doc.internal.pageSize.getHeight()).toBeCloseTo(210, 1);
+    const text = textOf(doc);
+    expect(text).toContain('DELIVERY CHALLAN');
+    expect(text).toContain('Shree Nidhi Fashion');
+    expect(text).toContain('15-01-2026');
+    expect(text).toContain('CUSTOMER COPY');
+    expect(text).toContain('OFFICE COPY');
+    expect(text).toContain('CORN - Jari CORN');
+  });
+
+  it('paginates extra item rows in lockstep across both copies', () => {
+    const rows = Array.from({ length: 11 }, (_, i) => ({
+      productName: `Item ${i + 1}`, quantity: 1, unitCode: 'PCS', grams: null, gramsPerPc: null
+    }));
+    const doc = buildChallanA4BookletPdf(input({ itemRows: rows }));
+    expect(doc.getNumberOfPages()).toBe(2);
+    expect(textOf(doc)).toContain('Item 11');
   });
 });
